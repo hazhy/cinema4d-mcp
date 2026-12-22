@@ -1,0 +1,60 @@
+import sys
+import unittest
+from mcp import Client, StdioServerParameters, types
+
+
+class Protocol(unittest.IsolatedAsyncioTestCase):
+    async def test_stdio(self):
+        self.assertEqual(types.LATEST_PROTOCOL_VERSION, "2026-07-28")
+        params = StdioServerParameters(command=sys.executable, args=["main.py"])
+        async with Client(params, mode="2026-07-28") as client:
+            tools = (await client.list_tools()).tools
+            self.assertGreaterEqual(len(tools), 26)
+            self.assertIn("batch_transform", {tool.name for tool in tools})
+            for tool in tools:
+                self.assertNotIn("ctx", tool.input_schema.get("properties", {}))
+
+    async def test_roundtrip(self):
+        from tests.offline import fixture
+
+        async with fixture(2) as (client, doc):
+            revision = (await client.call_tool("get_scene_info")).structured_content[
+                "revision"
+            ]
+            result = await client.call_tool(
+                "batch_transform",
+                {
+                    "revision": revision,
+                    "updates": [
+                        {"id": "0", "position": [1, 2, 3]},
+                        {"id": "1", "position": [3, 4, 5]},
+                    ],
+                },
+            )
+            self.assertEqual(result.structured_content["updated"], 2)
+            self.assertEqual(doc.first.position, (1, 2, 3))
+            self.assertEqual(doc.first.sibling.position, (3, 4, 5))
+
+    async def test_legacy_client_discovery(self):
+        params = StdioServerParameters(command=sys.executable, args=["main.py"])
+        async with Client(params, mode="legacy") as client:
+            self.assertIn(
+                "get_scene_info",
+                {tool.name for tool in (await client.list_tools()).tools},
+            )
+
+    async def test_unauthorized_socket_is_rejected(self):
+        import asyncio
+        import json
+        from tests.offline import fixture
+
+        async with fixture(1) as (client, doc):
+            reader, writer = await asyncio.open_connection("127.0.0.1", doc.port)
+            try:
+                writer.write(b'{"command":"get_scene_info","request_id":"x"}\n')
+                await writer.drain()
+                reply = json.loads(await reader.readline())
+                self.assertEqual(reply["error"], "Unauthorized")
+            finally:
+                writer.close()
+                await writer.wait_closed()

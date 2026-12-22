@@ -1,12 +1,18 @@
 """
 Cinema 4D MCP Server Plugin
-Updated for Cinema 4D R2025 compatibility
-Version 0.1.9 - Redshift inspection
+Studio bridge 0.2.0 with Cinema 4D 2024.2 compatibility
 """
 
 import c4d
 from c4d import gui
 import socket
+import select
+import uuid
+import secrets
+import tempfile
+from pathlib import Path
+from concurrent.futures import Future, CancelledError, TimeoutError
+from collections import deque
 import threading
 import json
 import time
@@ -36,8 +42,16 @@ if C4D_VERSION_MAJOR < 20:
 class C4DSocketServer(threading.Thread):
     """Socket Server running in a background thread, sending logs & status via queue."""
 
-    def __init__(self, msg_queue, host="127.0.0.1", port=5555):
+    def __init__(self, msg_queue, host="127.0.0.1", port=5556):
         super(C4DSocketServer, self).__init__()
+        self.token = secrets.token_hex(32)
+        self.token_dir = Path.home() / ".config" / "cinema4d-mcp"
+        self.jobs = queue.Queue(maxsize=16)
+        self.logs = deque(maxlen=100)
+        self.busy = False
+        self.stopped = threading.Event()
+        self.slots = threading.BoundedSemaphore(16)
+        self.document = self.dirty = None
         self.host = host
         self.port = port
         self.socket = None
@@ -58,259 +72,249 @@ class C4DSocketServer(threading.Thread):
         )  # Maps guid -> {'requested_name': str, 'actual_name': str}
 
     def log(self, message):
-        """Send log messages to UI via queue and trigger an event."""
-        self.msg_queue.put(("LOG", message))
-        c4d.SpecialEventAdd(PLUGIN_ID)  # Notify UI thread
+        # The timer flushes diagnostics in batches. Never echo scripts or payloads.
+        if "error" in message.lower() or "warning" in message.lower():
+            self.logs.append(message[:512])
 
     def update_status(self, status):
-        """Update status via queue and trigger an event."""
         self.msg_queue.put(("STATUS", status))
         c4d.SpecialEventAdd(PLUGIN_ID)
 
+    def submit(self, command, deadline):
+        job = Future()
+        self.jobs.put_nowait((job, command, deadline))
+        c4d.SpecialEventAdd(PLUGIN_ID)
+        return job
+
+    def pump(self):
+        """Drain ready work on the UI thread, yielding between expensive jobs."""
+        if self.busy:
+            return
+        self.busy = True
+        start = time.monotonic()
+        try:
+            while time.monotonic() - start < 0.008:
+                try:
+                    job, command, deadline = self.jobs.get_nowait()
+                except queue.Empty:
+                    break
+                if not job.set_running_or_notify_cancel():
+                    continue
+                if not self.running or time.monotonic() >= deadline:
+                    job.set_result({"error": "Expired before execution"})
+                    continue
+                try:
+                    job.set_result(self.dispatch(command))
+                except Exception as exc:
+                    job.set_result({"error": str(exc) or type(exc).__name__})
+        finally:
+            self.busy = False
+            if not self.jobs.empty():
+                c4d.SpecialEventAdd(PLUGIN_ID)
+
     def execute_on_main_thread(self, func, args=None, kwargs=None, _timeout=None):
-        """Execute a function on the main thread using a thread-safe queue and special event.
-
-        Since CallMainThread is not available in the Python SDK (R2025), we use
-        a thread-safe approach by queuing the function and triggering it via SpecialEventAdd.
-
-        Args:
-            func: The function to execute on the main thread
-            *args: Arguments to pass to the function
-            **kwargs: Keyword arguments to pass to the function
-                      Special keyword '_timeout': Override default timeout (in seconds)
-
-        Returns:
-            The result of executing the function on the main thread
-        """
-        args = args or ()
-        kwargs = kwargs or {}
-
-        # Extract the timeout parameter if provided, or use default
-        timeout = kwargs.pop("_timeout", None)
-
-        # Set appropriate timeout based on operation type
-        if timeout is None:
-            # Use different default timeouts based on the function name
-            func_name = func.__name__ if hasattr(func, "__name__") else str(func)
-
-            if "render" in func_name.lower():
-                timeout = 120  # 2 minutes for rendering
-                self.log(f"[C4D] Using extended timeout (120s) for rendering operation")
-            elif "save" in func_name.lower():
-                timeout = 60  # 1 minute for saving
-                self.log(f"[C4D] Using extended timeout (60s) for save operation")
-            elif "field" in func_name.lower():
-                timeout = 30  # 30 seconds for field operations
-                self.log(f"[C4D] Using extended timeout (30s) for field operation")
-            else:
-                timeout = 60  # Default timeout increased to 60 seconds
-
-        self.log(f"[C4D] Main thread execution will timeout after {timeout}s")
-
-        # Create a thread-safe container for the result
-        result_container = {"result": None, "done": False}
-
-        # Define a wrapper that will be executed on the main thread
-        def main_thread_exec():
-            try:
-                self.log(
-                    f"[C4D] Starting main thread execution of {func.__name__ if hasattr(func, '__name__') else 'function'}"
-                )
-                start_time = time.time()
-                result_container["result"] = func(*args, **kwargs)
-                execution_time = time.time() - start_time
-                self.log(
-                    f"[C4D] Main thread execution completed in {execution_time:.2f}s"
-                )
-            except Exception as e:
-                self.log(
-                    f"[**ERROR**] Error executing function on main thread: {str(e)}"
-                )
-                result_container["result"] = {"error": str(e)}
-            finally:
-                result_container["done"] = True
-            return True
-
-        # Queue the request and signal the main thread
-        self.log("[C4D] Queueing function for main thread execution")
-        self.msg_queue.put(("EXEC", main_thread_exec))
-        c4d.SpecialEventAdd(PLUGIN_ID)  # Notify UI thread
-
-        # Wait for the function to complete (with timeout)
-        start_time = time.time()
-        poll_interval = 0.01  # Small sleep to prevent CPU overuse
-        progress_interval = 1.0  # Log progress every second
-        last_progress = 0
-
-        while not result_container["done"]:
-            time.sleep(poll_interval)
-
-            # Calculate elapsed time
-            elapsed = time.time() - start_time
-
-            # Log progress periodically for long-running operations
-            if int(elapsed) > last_progress:
-                if elapsed > 5:  # Only start logging after 5 seconds
-                    self.log(
-                        f"[C4D] Waiting for main thread execution ({elapsed:.1f}s elapsed)"
-                    )
-                last_progress = int(elapsed)
-
-            # Check for timeout
-            if elapsed > timeout:
-                self.log(f"[C4D] Main thread execution timed out after {elapsed:.2f}s")
-                return {"error": f"Execution on main thread timed out after {timeout}s"}
-
-        # Improved result handling
-        if result_container["result"] is None:
-            self.log(
-                "[C4D] ## Warning ##: Function execution completed but returned None"
-            )
-            # Return a structured response instead of None
-            return {
-                "status": "completed",
-                "result": None,
-                "warning": "Function returned None",
-            }
-
-        return result_container["result"]
+        # Legacy handlers are already inside pump. Never enqueue recursively.
+        return func(*(args or ()), **(kwargs or {}))
 
     def run(self):
-        """Main server loop"""
         try:
-            self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            self.socket.bind((self.host, self.port))
-            self.socket.listen(5)
-            self.running = True
-            self.update_status("Online")
-            self.log(f"[C4D] Server started on {self.host}:{self.port}")
-
-            while self.running:
-                client, addr = self.socket.accept()
-                self.log(f"[C4D] Client connected from {addr}")
-                threading.Thread(target=self.handle_client, args=(client,)).start()
-
-        except Exception as e:
-            self.log(f"[C4D] Server Error: {str(e)}")
-            self.update_status("Offline")
+            with socket.socket() as listener:
+                self.socket = listener
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                listener.bind((self.host, self.port))
+                listener.listen(16)
+                self.token_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(dir=self.token_dir, delete=False, mode="w") as key:
+                    key.write(self.token)
+                os.replace(key.name, self.token_dir / f"{listener.getsockname()[1]}.token")
+                listener.settimeout(0.5)
+                self.running = True
+                self.update_status("Online")
+                while not self.stopped.is_set():
+                    try:
+                        client, _ = listener.accept()
+                    except socket.timeout:
+                        continue
+                    if not self.slots.acquire(False):
+                        client.close()
+                        continue
+                    threading.Thread(target=self.handle_client, args=(client,), daemon=True).start()
+        except OSError as exc:
+            if not self.stopped.is_set():
+                self.log(f"Error starting listener: {exc}")
+        finally:
             self.running = False
+            self.update_status("Offline")
 
     def handle_client(self, client):
-        """Handle incoming client connections."""
-        buffer = ""
+        job = None
         try:
-            while self.running:
-                data = client.recv(4096)
-                if not data:
-                    break
-
-                # Add received data to buffer
-                buffer += data.decode("utf-8")
-
-                # Process complete messages (separated by newlines)
-                while "\n" in buffer:
-                    message, buffer = buffer.split("\n", 1)
-                    self.log(f"[C4D] Received: {message}")
-
-                    try:
-                        # Parse the command
-                        command = json.loads(message)
-                        command_type = command.get("command", "")
-
-                        # Scene info & execution
-                        if command_type == "get_scene_info":
-                            response = self.handle_get_scene_info()
-                        elif command_type == "list_objects":
-                            response = self.handle_list_objects()
-                        elif command_type == "group_objects":
-                            response = self.handle_group_objects(command)
-                        elif command_type == "execute_python":
-                            response = self.handle_execute_python(command)
-                        elif command_type == "save_scene":
-                            response = self.handle_save_scene(command)
-                        elif command_type == "load_scene":
-                            response = self.handle_load_scene(command)
-                        elif command_type == "set_keyframe":
-                            response = self.handle_set_keyframe(command)
-                        # Object creation & modification
-                        elif command_type == "add_primitive":
-                            response = self.handle_add_primitive(command)
-                        elif command_type == "modify_object":
-                            response = self.handle_modify_object(command)
-                        elif command_type == "create_abstract_shape":
-                            response = self.handle_create_abstract_shape(command)
-                        # Materials & shaders
-                        elif command_type == "create_material":
-                            response = self.handle_create_material(command)
-                        elif command_type == "apply_material":
-                            response = self.handle_apply_material(command)
-                        elif command_type == "apply_shader":
-                            response = self.handle_apply_shader(command)
-                        elif command_type == "inspect_redshift_materials":
-                            response = self.handle_inspect_redshift_materials(command)
-                        elif command_type == "validate_redshift_materials":
-                            response = self.handle_validate_redshift_materials(command)
-                        # Rendering & preview
-                        elif command_type == "render_frame":
-                            response = self.handle_render_frame(command)
-                        elif command_type == "render_preview":
-                            response = self.handle_render_preview_base64()
-                        elif command_type == "snapshot_scene":
-                            response = self.handle_snapshot_scene(command)
-                        # Camera & light handling
-                        elif command_type == "create_camera":
-                            response = self.handle_create_camera(command)
-                        elif command_type == "animate_camera":
-                            response = self.handle_animate_camera(command)
-                        elif command_type == "create_light":
-                            response = self.handle_create_light(command)
-                        # MoGraph/dynamics
-                        elif command_type == "create_mograph_cloner":
-                            response = self.handle_create_mograph_cloner(command)
-                        elif command_type == "add_effector":
-                            response = self.handle_add_effector(command)
-                        elif command_type == "apply_mograph_fields":
-                            response = self.handle_apply_mograph_fields(command)
-                        elif command_type == "create_soft_body":
-                            response = self.handle_create_soft_body(command)
-                        elif command_type == "apply_dynamics":
-                            response = self.handle_apply_dynamics(command)
-                        else:
-                            response = {"error": f"Unknown command: {command_type}"}
-
-                        # Send the response as JSON
-                        response_json = json.dumps(response) + "\n"
-                        client.sendall(response_json.encode("utf-8"))
-                        self.log(f"[C4D] Sent response for {command_type}")
-
-                    except json.JSONDecodeError:
-                        error_response = {"error": "Invalid JSON format"}
-                        client.sendall(
-                            (json.dumps(error_response) + "\n").encode("utf-8")
-                        )
-                    except Exception as e:
-                        error_response = {
-                            "error": f"Error processing command: {str(e)}"
-                        }
-                        client.sendall(
-                            (json.dumps(error_response) + "\n").encode("utf-8")
-                        )
-                        self.log(f"[**ERROR**] Error processing command: {str(e)}")
-
-        except Exception as e:
-            self.log(f"[C4D] Client error: {str(e)}")
+            with client:
+                client.settimeout(5)
+                with client.makefile("rb") as stream:
+                    line = stream.readline(4 << 20)
+                if not line.endswith(b"\n"):
+                    return
+                command = json.loads(line)
+                key = command["request_id"]
+                if not secrets.compare_digest(command.pop("token", ""), self.token):
+                    client.sendall(json.dumps({"request_id": key, "error": "Unauthorized"}).encode() + b"\n")
+                    return
+                deadline = time.monotonic() + 30
+                try:
+                    job = self.submit(command, deadline)
+                except queue.Full:
+                    result = {"error": "Queue full"}
+                else:
+                    while True:
+                        try:
+                            result = job.result(timeout=0.1)
+                            break
+                        except TimeoutError:
+                            if select.select([client], [], [], 0)[0]:
+                                job.cancel()
+                                return
+                            if time.monotonic() >= deadline and job.cancel():
+                                result = {"error": "Expired before execution"}
+                                break
+                packet = json.dumps(dict(result, request_id=key), default=str, allow_nan=False).encode()
+                if len(packet) > 30 << 20:
+                    packet = json.dumps({"request_id": key, "error": "Result too large. Check scene before retry."}).encode()
+                client.sendall(packet + b"\n")
+        except (OSError, ValueError, TypeError, KeyError, CancelledError) as exc:
+            self.log(f"Client error: {exc}")
         finally:
-            client.close()
-            self.log("[C4D] Client disconnected")
+            if job is not None:
+                job.cancel()
+            self.slots.release()
 
     def stop(self):
-        """Stop the server."""
+        self.stopped.set()
         self.running = False
         if self.socket:
             self.socket.close()
-        self.update_status("Offline")
-        self.log("[C4D] Server stopped")
+        while not self.jobs.empty():
+            self.jobs.get_nowait()[0].cancel()
+
+    def dispatch(self, command):
+        doc = c4d.documents.GetActiveDocument()
+        if not doc:
+            raise ValueError("No active document")
+        stamp = doc.GetDirty(c4d.DIRTYFLAGS_DATA)
+        if self.document != doc or stamp != self.dirty:
+            self.document, self.dirty = doc, stamp
+            self.revision = uuid.uuid4().hex
+            self._guid_to_name_registry.clear()
+            self._name_to_guid_registry.clear()
+        if command["command"] not in ("get_scene_info", "list_objects", "inspect_redshift_materials"):
+            if command.get("revision") != self.revision:
+                raise ValueError("Scene conflict. Read get_scene_info or list_objects and replan.")
+            # Rotate before work so even a partial failure invalidates old plans.
+            self.revision = uuid.uuid4().hex
+            c4d.StopAllThreads()
+        result = self._execute(command)
+        if doc == c4d.documents.GetActiveDocument():
+            self.dirty = doc.GetDirty(c4d.DIRTYFLAGS_DATA)
+        else:
+            self.document = None
+        return dict(result, revision=self.revision)
+
+    def batch_transform(self, updates):
+        """Validate every target before touching any object. One traversal, one undo."""
+        if not isinstance(updates, list) or not 1 <= len(updates) <= 4096:
+            raise ValueError("Expected 1 to 4096 updates")
+        changes = {}
+        for update in updates:
+            key, xyz = update["id"], update["position"]
+            if key in changes or len(xyz) != 3 or not all(math.isfinite(v) for v in xyz):
+                raise ValueError("Duplicate ID or invalid coordinates")
+            changes[key] = c4d.Vector(*xyz)
+        doc = self.document
+        targets = {}
+        for obj in self._iter_scene_objects(doc.GetFirstObject()):
+            key = str(obj.GetGUID())
+            if key in changes:
+                if key in targets:
+                    raise ValueError("Ambiguous object ID")
+                targets[key] = obj
+        if targets.keys() != changes.keys():
+            raise ValueError("Missing object. Refresh list_objects.")
+        doc.StartUndo()
+        try:
+            for key, obj in targets.items():
+                doc.AddUndo(c4d.UNDOTYPE_CHANGE, obj)
+                obj.SetRelPos(changes[key])
+        finally:
+            doc.EndUndo()
+            c4d.EventAdd()
+        return {"updated": len(targets)}
+
+    def _execute(self, command):
+        if command["command"] == "batch_transform":
+            return self.batch_transform(command["updates"])
+        command_type = command["command"]
+        if command_type == "get_scene_info":
+            response = self.handle_get_scene_info()
+        elif command_type == "list_objects":
+            response = self.handle_list_objects()
+        elif command_type == "group_objects":
+            response = self.handle_group_objects(command)
+        elif command_type == "execute_python":
+            response = self.handle_execute_python(command)
+        elif command_type == "save_scene":
+            response = self.handle_save_scene(command)
+        elif command_type == "load_scene":
+            response = self.handle_load_scene(command)
+        elif command_type == "set_keyframe":
+            response = self.handle_set_keyframe(command)
+        # Object creation & modification
+        elif command_type == "add_primitive":
+            response = self.handle_add_primitive(command)
+        elif command_type == "modify_object":
+            response = self.handle_modify_object(command)
+        elif command_type == "create_abstract_shape":
+            response = self.handle_create_abstract_shape(command)
+        # Materials & shaders
+        elif command_type == "create_material":
+            response = self.handle_create_material(command)
+        elif command_type == "apply_material":
+            response = self.handle_apply_material(command)
+        elif command_type == "apply_shader":
+            response = self.handle_apply_shader(command)
+        elif command_type == "inspect_redshift_materials":
+            response = self.handle_inspect_redshift_materials(command)
+        elif command_type == "validate_redshift_materials":
+            response = self.handle_validate_redshift_materials(command)
+        # Rendering & preview
+        elif command_type == "render_frame":
+            response = self.handle_render_frame(command)
+        elif command_type == "render_preview":
+            frame = command.get("frame", self.document.GetTime().GetFrame(self.document.GetFps()))
+            response = self.handle_render_preview_base64(frame, command.get("width", 640), command.get("height", 360))
+        elif command_type == "snapshot_scene":
+            response = self.handle_snapshot_scene(command)
+        # Camera & light handling
+        elif command_type == "create_camera":
+            response = self.handle_create_camera(command)
+        elif command_type == "animate_camera":
+            response = self.handle_animate_camera(command)
+        elif command_type == "create_light":
+            response = self.handle_create_light(command)
+        # MoGraph/dynamics
+        elif command_type == "create_mograph_cloner":
+            response = self.handle_create_mograph_cloner(command)
+        elif command_type == "add_effector":
+            response = self.handle_add_effector(command)
+        elif command_type == "apply_mograph_fields":
+            response = self.handle_apply_mograph_fields(command)
+        elif command_type == "create_soft_body":
+            response = self.handle_create_soft_body(command)
+        elif command_type == "apply_dynamics":
+            response = self.handle_apply_dynamics(command)
+        else:
+            response = {"error": f"Unknown command: {command_type}"}
+
+        return response
 
     # Basic commands
     def handle_get_scene_info(self):
@@ -333,22 +337,11 @@ class C4DSocketServer(threading.Thread):
 
     def count_objects(self, doc):
         """Count all objects in the document."""
-        count = 0
-        obj = doc.GetFirstObject()
-        while obj:
-            count += 1
-            obj = obj.GetNext()
-        return count
+        return sum(1 for _ in self._iter_scene_objects(doc.GetFirstObject()))
 
     def count_polygons(self, doc):
-        """Count all polygons in the document."""
-        count = 0
-        obj = doc.GetFirstObject()
-        while obj:
-            if obj.GetType() == c4d.Opolygon:
-                count += obj.GetPolygonCount()
-            obj = obj.GetNext()
-        return count
+        return sum(obj.GetPolygonCount() for obj in self._iter_scene_objects(doc.GetFirstObject())
+                   if obj.GetType() == c4d.Opolygon)
 
     def get_object_type_name(self, obj):
         """Get a human-readable object type name."""
@@ -431,229 +424,15 @@ class C4DSocketServer(threading.Thread):
             f"[C4D FIND] Attempting to find: '{search_term}' (Treat as GUID: {use_guid})"
         )
 
-        # --- GUID Search Logic ---
-        if use_guid:
-            guid_to_find = search_term
-            # --- FIXED: GUID format check ---
-            # C4D GUIDs converted with str() are typically long numbers (sometimes negative).
-            # Check if it's likely numeric and long enough. Hyphen is NOT required.
-            is_valid_guid_format = False
-            if guid_to_find:  # Check if not empty
-                try:
-                    int(guid_to_find)  # Check if it can be interpreted as an integer
-                    if len(guid_to_find) > 10:  # Check if it's reasonably long
-                        is_valid_guid_format = True
-                except ValueError:
-                    is_valid_guid_format = False  # Not purely numeric
-            # --- END FIXED ---
-
-            if not is_valid_guid_format:
-                self.log(
-                    f"[C4D FIND] ## Warning ##: Invalid format/length for GUID search: '{guid_to_find}'. Treating as name."
-                )
-                use_guid = False  # Fallback to name search
-            else:
-                # 1. Try direct C4D SearchObject
-                obj_from_search = doc.SearchObject(guid_to_find)
-                if obj_from_search:
-                    self.log(
-                        f"[C4D FIND] Success (GUID Scene Search): Found '{obj_from_search.GetName()}' (GUID: {guid_to_find})"
-                    )
-                    current_actual_name = obj_from_search.GetName()
-                    reg_entry = self._guid_to_name_registry.get(guid_to_find)
-                    if (
-                        not reg_entry
-                        or reg_entry.get("actual_name") != current_actual_name
-                    ):
-                        req_name = (
-                            reg_entry.get("requested_name", current_actual_name)
-                            if reg_entry
-                            else current_actual_name
-                        )
-                        self.register_object_name(obj_from_search, req_name)
-                    return obj_from_search
-
-                # 2. Manual iteration fallback
-                self.log(
-                    f"[C4D FIND] Info: doc.SearchObject failed for GUID {guid_to_find}. Iterating manually..."
-                )
-                all_objects = self._get_all_objects(doc)
-                found_obj_manual = None
-                for obj_iter in all_objects:
-                    try:
-                        iter_guid = str(obj_iter.GetGUID())
-                        if iter_guid == guid_to_find:
-                            self.log(
-                                f"[C4D FIND] Success (GUID Manual Iteration): Found '{obj_iter.GetName()}' (GUID: {guid_to_find})"
-                            )
-                            found_obj_manual = obj_iter
-                            break
-                    except Exception as e_iter:
-                        self.log(
-                            f"[C4D FIND] Error checking GUID during iteration for '{obj_iter.GetName()}': {e_iter}"
-                        )
-
-                if found_obj_manual:
-                    current_actual_name = found_obj_manual.GetName()
-                    reg_entry = self._guid_to_name_registry.get(guid_to_find)
-                    if (
-                        reg_entry
-                        and reg_entry.get("actual_name") != current_actual_name
-                    ):
-                        req_name = reg_entry.get("requested_name", current_actual_name)
-                        self.register_object_name(found_obj_manual, req_name)
-                    elif not reg_entry:
-                        self.register_object_name(
-                            found_obj_manual, found_obj_manual.GetName()
-                        )
-                    return found_obj_manual
-
-                # 3. If both failed, cleanup registry
-                self.log(
-                    f"[C4D FIND] Failed (GUID): Object with GUID '{guid_to_find}' not found by SearchObject or Manual Iteration."
-                )
-                if guid_to_find in self._guid_to_name_registry:
-                    self.log(
-                        f"[C4D FIND] Cleaning registry for supposedly existing but unfound GUID {guid_to_find}."
-                    )
-                    reg_entry = self._guid_to_name_registry.pop(guid_to_find, None)
-                    if reg_entry:
-                        req_name_lower = reg_entry.get("requested_name", "").lower()
-                        act_name_lower = reg_entry.get("actual_name", "").lower()
-                        if req_name_lower:
-                            self._name_to_guid_registry.pop(req_name_lower, None)
-                        if act_name_lower and act_name_lower != req_name_lower:
-                            self._name_to_guid_registry.pop(act_name_lower, None)
-                return None
-
-        # --- Name Search Logic (Keep as is from previous correction) ---
-        name_to_find_lower = search_term.lower()
-
-        # 1. Check registry by name -> GUID -> Object
-        guid_from_registry = self._name_to_guid_registry.get(name_to_find_lower)
-        if guid_from_registry:
-            obj_from_guid_lookup = self.find_object_by_name(
-                doc, guid_from_registry, use_guid=True
-            )
-            if obj_from_guid_lookup:
-                stored_names = self._guid_to_name_registry.get(guid_from_registry, {})
-                actual_name_reg = stored_names.get("actual_name", "").lower()
-                requested_name_reg = stored_names.get("requested_name", "").lower()
-                found_name_actual = obj_from_guid_lookup.GetName().lower()
-                if name_to_find_lower in [
-                    actual_name_reg,
-                    requested_name_reg,
-                    found_name_actual,
-                ]:
-                    self.log(
-                        f"[C4D FIND] Success (Registry Name '{search_term}' -> GUID {guid_from_registry}): Found '{obj_from_guid_lookup.GetName()}'"
-                    )
-                    if found_name_actual != actual_name_reg:
-                        self.register_object_name(
-                            obj_from_guid_lookup,
-                            stored_names.get("requested_name", search_term),
-                        )
-                    return obj_from_guid_lookup
-                else:
-                    self.log(
-                        f"[C4D FIND] ## Warning ## Registry inconsistency for name '{search_term}'. Continuing search."
-                    )
-            else:
-                self.log(
-                    f"[C4D FIND] ## Warning ## Name '{search_term}' maps to non-existent GUID. Cleaning registry."
-                )
-                self._name_to_guid_registry.pop(name_to_find_lower, None)
-                reg_entry = self._guid_to_name_registry.pop(guid_from_registry, None)
-                if reg_entry:
-                    other_name_key = (
-                        "actual_name"
-                        if name_to_find_lower
-                        == reg_entry.get("requested_name", "").lower()
-                        else "requested_name"
-                    )
-                    other_name_val = reg_entry.get(other_name_key, "").lower()
-                    if other_name_val:
-                        self._name_to_guid_registry.pop(other_name_val, None)
-
-        # 2. Direct name search
-        all_objects_name = self._get_all_objects(doc)
-        for obj in all_objects_name:
-            if obj.GetName().strip().lower() == name_to_find_lower:
-                self.log(
-                    f"[C4D FIND] Success (Direct Name Search): Found '{obj.GetName()}'"
-                )
-                self.register_object_name(obj, search_term)
-                return obj
-
-        # 3. Comment Tag Search
-        self.log(f"[C4D FIND] Trying comment tag search for '{search_term}'")
-        if hasattr(c4d, "Tcomment"):
-            for obj in all_objects_name:
-                for tag in obj.GetTags():
-                    if tag.GetType() == c4d.Tcomment:
-                        try:
-                            tag_text = tag[c4d.COMMENTTAG_TEXT]
-                            if tag_text and tag_text.startswith("MCP_NAME:"):
-                                tagged_name = tag_text[9:].strip()
-                                if tagged_name.lower() == name_to_find_lower:
-                                    self.log(
-                                        f"[C4D FIND] Success (Comment Tag): Found '{obj.GetName()}'"
-                                    )
-                                    self.register_object_name(obj, search_term)
-                                    return obj
-                        except Exception as e:
-                            self.log(f"Error reading comment tag: {e}")
-
-        # 4. User Data Search
-        self.log(f"[C4D FIND] Trying user data search for '{search_term}'")
-        for obj in all_objects_name:
-            try:
-                userdata = obj.GetUserDataContainer()
-                if userdata:
-                    for i in range(len(userdata)):
-                        desc_id_tuple = obj.GetUserDataContainer()[i]
-                        if (
-                            isinstance(desc_id_tuple, tuple)
-                            and len(desc_id_tuple) > c4d.DESC_NAME
-                        ):
-                            if desc_id_tuple[c4d.DESC_NAME] == "mcp_original_name":
-                                desc_id = desc_id_tuple[c4d.DESC_ID]
-                                if obj[desc_id].strip().lower() == name_to_find_lower:
-                                    self.log(
-                                        f"[C4D FIND] Success (User Data): Found '{obj.GetName()}'"
-                                    )
-                                    self.register_object_name(obj, search_term)
-                                    return obj
-            except Exception as e:
-                self.log(f"Error checking user data for '{obj.GetName()}': {e}")
-
-        # 5. Fuzzy Name Search
-        self.log(f"[C4D FIND] Trying fuzzy name matching for '{search_term}'")
-        similar_objects = []
-        for obj in all_objects_name:
-            obj_name_lower = obj.GetName().strip().lower()
-            if (
-                name_to_find_lower in obj_name_lower
-                or obj_name_lower in name_to_find_lower
-                or obj_name_lower.startswith(name_to_find_lower)
-                or name_to_find_lower.startswith(obj_name_lower)
-            ):
-                similarity = abs(len(obj_name_lower) - len(name_to_find_lower))
-                similar_objects.append((obj, similarity))
-        if similar_objects:
-            similar_objects.sort(key=lambda pair: pair[1])
-            closest_match = similar_objects[0][0]
-            self.log(
-                f"[C4D FIND] Success (Fuzzy Fallback): Using '{closest_match.GetName()}' for '{search_term}'"
-            )
-            self.register_object_name(closest_match, search_term)
-            return closest_match
-
-        # Final failure
-        self.log(
-            f"[C4D FIND] Failed: Object '{search_term}' not found after all checks."
-        )
-        return None
+        # Live writes must never fall back to a different, similarly named object.
+        matches = []
+        for obj in self._iter_scene_objects(doc.GetFirstObject()):
+            value = str(obj.GetGUID()) if use_guid else obj.GetName().strip()
+            if value == search_term:
+                matches.append(obj)
+                if len(matches) > 1:
+                    raise ValueError("Ambiguous object name or ID")
+        return matches[0] if matches else None
 
     def _get_all_objects(self, doc):
         """Recursively collects all objects in the scene into a flat list."""
@@ -1314,6 +1093,7 @@ class C4DSocketServer(threading.Thread):
                 if not rd_clone:
                     return {"error": "RenderData clone failed"}
 
+                previous_time = doc.GetTime()
                 try:
                     doc.InsertRenderData(rd_clone)
                     doc.SetActiveRenderData(rd_clone)  # Required activation
@@ -1326,13 +1106,7 @@ class C4DSocketServer(threading.Thread):
                         c4d.RDATA_FRAMESEQUENCE_CURRENTFRAME
                     )
 
-                    # 4. Mandatory Flags (SDK §9.4.5)
-                    render_flags = (
-                        c4d.RENDERFLAGS_EXTERNAL
-                        | c4d.RENDERFLAGS_SHOWERRORS
-                        | 0x00040000  # EMBREE_STREAMING
-                        | c4d.RENDERFLAGS_NODOCUMENTCLONE
-                    )
+                    render_flags = c4d.RENDERFLAGS_EXTERNAL
 
                     # 5. Bitmap Initialization (SDK §11.2.3)
                     bmp = c4d.bitmaps.MultipassBitmap(width, height, c4d.COLORMODE_RGB)
@@ -1364,6 +1138,8 @@ class C4DSocketServer(threading.Thread):
                     }
 
                 finally:
+                    doc.SetTime(previous_time)
+                    doc.SetActiveRenderData(original_rd)
                     # 9. Correct Resource Cleanup (SDK §9.1.4)
                     if rd_clone:
                         rd_clone.Remove()  # Fixed removal method
@@ -2070,9 +1846,9 @@ class C4DSocketServer(threading.Thread):
         Generates a snapshot: object list + base64 preview render.
         Uses the corrected core render logic via handle_render_preview_base64.
         """
-        doc = c4d.documents.GetActiveDocument()
-        if not doc:
-            return {"error": "No active document for snapshot."}
+        if command and (command.get("file_path") or command.get("include_assets")):
+            return {"error": "Snapshot is in-memory only. Use save_scene for files."}
+        doc = self.document
 
         frame = doc.GetTime().GetFrame(doc.GetFps())
         width, height = 640, 360
@@ -2108,6 +1884,8 @@ class C4DSocketServer(threading.Thread):
             if isinstance(render_result, dict) and "traceback" in render_result:
                 render_info["traceback"] = render_result["traceback"]
 
+        if not render_info["success"]:
+            return {"error": render_info["error"]}
         # 3. Return combined result
         return {
             "objects": objects,
@@ -2857,16 +2635,12 @@ class C4DSocketServer(threading.Thread):
         def load_scene_on_main_thread(file_path):
             try:
                 # Load the document
-                new_doc = c4d.documents.LoadDocument(file_path, c4d.SCENEFILTER_NONE)
+                new_doc = c4d.documents.LoadDocument(file_path, c4d.SCENEFILTER_OBJECTS | c4d.SCENEFILTER_MATERIALS)
                 if not new_doc:
                     return {"error": f"Failed to load document from {file_path}"}
 
-                # Set the new document as active
-                c4d.documents.SetActiveDocument(new_doc)
-
-                # Add the document to the documents list
-                # (only needed if the document wasn't loaded by the document manager)
                 c4d.documents.InsertBaseDocument(new_doc)
+                c4d.documents.SetActiveDocument(new_doc)
 
                 # Update Cinema 4D
                 c4d.EventAdd()
@@ -2881,7 +2655,7 @@ class C4DSocketServer(threading.Thread):
 
         # Execute the load function on the main thread with extended timeout
         result = self.execute_on_main_thread(
-            load_scene_on_main_thread, file_path, _timeout=60
+            load_scene_on_main_thread, (file_path,), _timeout=60
         )
         return result
 
@@ -2897,17 +2671,7 @@ class C4DSocketServer(threading.Thread):
                 )
                 return {"error": "No Python code provided"}
 
-        # For security, limit available modules
-        allowed_imports = [
-            "c4d",
-            "math",
-            "random",
-            "time",
-            "json",
-            "os.path",
-            "sys",
-        ]
-
+        # Trusted local scripts only. Keyword checks do not provide isolation.
         # Check for potentially harmful imports or functions
         for banned_keyword in [
             "os.system",
@@ -2924,106 +2688,29 @@ class C4DSocketServer(threading.Thread):
 
         self.log(f"[C4D PYTHON] Executing Python code")
 
-        # Prepare improved capture function with thread-safe collection
-        captured_output = []
-        import sys
-        import traceback
         from io import StringIO
 
-        # Execute the code on the main thread
-        def execute_code():
-            # Save original stdout
-            original_stdout = sys.stdout
-            # Create a StringIO object to capture output
-            string_io = StringIO()
+        class Output(StringIO):
+            truncated = False
 
+            def write(self, text):
+                remaining = max(0, 65536 - self.tell())
+                if len(text) > remaining:
+                    self.truncated = True
+                return super().write(text[:remaining])
+
+        with Output() as output:
+            def capture(*args, **kwargs):
+                kwargs.setdefault("file", output)
+                print(*args, **kwargs)
+
+            scope = dict(c4d=c4d, math=math, time=time, json=json,
+                         random=__import__("random"), doc=self.document, print=capture)
             try:
-                # Redirect stdout to our capture object
-                sys.stdout = string_io
-
-                # Create a new namespace with limited globals
-                sandbox = {
-                    "c4d": c4d,
-                    "math": __import__("math"),
-                    "random": __import__("random"),
-                    "time": __import__("time"),
-                    "json": __import__("json"),
-                    "doc": c4d.documents.GetActiveDocument(),
-                }
-
-                # Print startup message
-                print("[C4D PYTHON] Starting script execution")
-
-                # Execute the code
-                exec(code, sandbox)
-
-                # Print completion message
-                print("[C4D PYTHON] Script execution completed")
-
-                # Get any variables that were set in the code
-                result_vars = {
-                    k: v
-                    for k, v in sandbox.items()
-                    if not k.startswith("__")
-                    and k not in ["c4d", "math", "random", "time", "json", "doc"]
-                }
-
-                # Get captured output
-                full_output = string_io.getvalue()
-
-                # Process variables to make them serializable
-                processed_vars = {}
-                for k, v in result_vars.items():
-                    try:
-                        # Try to make the value JSON-serializable
-                        if hasattr(v, "__dict__"):
-                            processed_vars[k] = f"<{type(v).__name__} object>"
-                        else:
-                            processed_vars[k] = str(v)
-                    except:
-                        processed_vars[k] = f"<{type(v).__name__} object>"
-
-                # Return results
-                return {
-                    "success": True,
-                    "output": full_output,
-                    "variables": processed_vars,
-                }
-
-            except Exception as e:
-                error_msg = f"Python execution error: {str(e)}"
-                self.log(f"[C4D PYTHON] {error_msg}")
-
-                # Get traceback info
-                tb = traceback.format_exc()
-
-                # Get any output captured before the error
-                captured = string_io.getvalue()
-
-                # Return error with details
-                return {
-                    "error": error_msg,
-                    "traceback": tb,
-                    "output": captured,
-                }
-            finally:
-                # Restore original stdout
-                sys.stdout = original_stdout
-
-                # Close the StringIO object
-                string_io.close()
-
-        # Execute on main thread with extended timeout
-        result = self.execute_on_main_thread(execute_code, _timeout=30)
-
-        # Check for empty output and add warning
-        if result.get("success") and not result.get("output").strip():
-            self.log(
-                "[C4D PYTHON] ## Warning ##: Script executed successfully but produced no output"
-            )
-            result["warning"] = "Script executed but produced no output"
-
-        return result
+                exec(code, scope)
+            except Exception as exc:
+                return {"error": f"Python execution error: {exc}", "output": output.getvalue()}
+            return {"success": True, "output": output.getvalue(), "truncated": output.truncated}
 
     def handle_create_mograph_cloner(self, command):
         """Handle create_mograph_cloner command with context and fixed parameter names."""
@@ -6614,6 +6301,7 @@ class C4DSocketServer(threading.Thread):
             render_duration = 0.0
             original_rd = None  # Keep track of original RD
             rd_clone = None  # Keep track of clone RD
+            previous_time = doc.GetTime()
             temp_rd_inserted = False
             try:
                 # --- Start Core Logic Adaptation ---
@@ -6711,6 +6399,7 @@ class C4DSocketServer(threading.Thread):
                     "traceback": tb,
                 }
             finally:
+                doc.SetTime(previous_time)
                 # Cleanup render data clone
                 if temp_rd_inserted and original_rd:
                     try:
@@ -7105,66 +6794,27 @@ class SocketServerDialog(gui.GeDialog):
         return True
 
     def CoreMessage(self, id, msg):
-        """Handles UI updates and main thread execution triggered by SpecialEventAdd()."""
         if id == PLUGIN_ID:
-            try:
-                # Process all pending messages in the queue
-                while not self.msg_queue.empty():
-                    try:
-                        # Get next message from queue with timeout to avoid potential deadlocks
-                        msg_type, msg_value = self.msg_queue.get(timeout=0.1)
-
-                        # Process based on message type
-                        if msg_type == "STATUS":
-                            self.UpdateStatusText(msg_value)
-                        elif msg_type == "LOG":
-                            self.AppendLog(msg_value)
-                        elif msg_type == "EXEC":
-                            # Execute function on main thread
-                            if callable(msg_value):
-                                try:
-                                    msg_value()
-                                except Exception as e:
-                                    error_msg = f"[**ERROR**] Error in main thread execution: {str(e)}"
-                                    self.AppendLog(error_msg)
-                                    print(
-                                        error_msg
-                                    )  # Also print to console for debugging
-                            else:
-                                self.AppendLog(
-                                    f"[C4D] ## Warning ##: Non-callable value received: {type(msg_value)}"
-                                )
-                        else:
-                            self.AppendLog(
-                                f"[C4D] ## Warning ##: Unknown message type: {msg_type}"
-                            )
-                    except queue.Empty:
-                        # Queue timeout - break the loop to prevent blocking
-                        break
-                    except Exception as e:
-                        # Handle any other exceptions during message processing
-                        error_msg = f"[**ERROR**] Error processing message: {str(e)}"
-                        self.AppendLog(error_msg)
-                        print(error_msg)  # Also print to console for debugging
-            except Exception as e:
-                # Catch all exceptions to prevent Cinema 4D from crashing
-                error_msg = f"[C4D] Critical error in message processing: {str(e)}"
-                print(error_msg)  # Print to console as UI might be unstable
-                try:
-                    self.AppendLog(error_msg)
-                except:
-                    pass  # Ignore if we can't even log to UI
-
+            while not self.msg_queue.empty():
+                self.UpdateStatusText(self.msg_queue.get_nowait()[1])
+            if self.server:
+                self.server.pump()
         return True
 
     def Timer(self, msg):
-        """Periodic UI update in case SpecialEventAdd() missed something."""
         if self.server:
-            if not self.server.running:  # Detect unexpected crashes
-                self.UpdateStatusText("Offline")
-                self.Enable(1011, True)
-                self.Enable(1012, False)
+            self.server.pump()
+            if self.server.logs:
+                lines = []
+                while self.server.logs:
+                    lines.append(self.server.logs.popleft())
+                self.AppendLog("\n".join(lines))
+            if not self.server.is_alive():
+                self.StopServer()
         return True
+
+    def DestroyWindow(self):
+        self.StopServer()
 
     def UpdateStatusText(self, status):
         """Update server status UI."""
@@ -7176,7 +6826,7 @@ class SocketServerDialog(gui.GeDialog):
         """Append log messages to UI."""
         existing_text = self.GetString(1004)
         new_text = (existing_text + "\n" + message).strip()
-        self.SetString(1004, new_text)
+        self.SetString(1004, new_text[-16384:])
 
     def Command(self, id, msg):
         if id == 1011:  # Start Server button

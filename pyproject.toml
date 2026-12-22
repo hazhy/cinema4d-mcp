@@ -4,15 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cinema4d-mcp"
-version = "0.1.2"
-description = "Cinema 4D MCP Server for Claude Desktop with MoGraph support"
+version = "0.2.0"
+description = "Local Cinema 4D MCP server with revision-checked batch editing"
 authors = [
-    {name = "Your Name", email = "your.email@example.com"}
+    {name = "Cinema 4D MCP contributors"}
 ]
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
-    "mcp>=1.2.0",
+    "mcp==2.4.0",
     "starlette",
 ]
 
