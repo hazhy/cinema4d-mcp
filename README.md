@@ -2,13 +2,13 @@
 
 An experimental fork of [ttiimmaacc/cinema4d-mcp](https://github.com/ttiimmaacc/cinema4d-mcp) for local, multi-client editing. Includes Cinema 4D 2024.2 compatibility changes. The stdio server uses the official Python SDK 2.4.0 and targets [MCP 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28). Legacy discovery is tested too.
 
-**Offline validation only.** Test on disposable scenes before production use. Native Python scripts and rendering can block or crash the host. Keep backups. A snapshot is an in-memory object list and preview. Use `save_scene` with an explicit path for a scene file.
+**Experimental.** Tested on macOS with Cinema 4D 2024.2. Test on disposable scenes before production use. Native Python scripts and rendering can block or crash the host. Keep backups. A snapshot is an in-memory object list and preview. Use `save_scene` with an explicit path for a scene file.
 
 ## Run locally
 
 1. Install uv and run `uv sync --locked` in this checkout. The external server needs Python 3.11 or newer. Cinema 4D uses its own interpreter.
-2. With Cinema 4D closed, back up the original plugin outside its plugin directories. Put `c4d_plugin/mcp_server_plugin.pyp` in the preferences plugins directory. Load only one copy. Both versions use the same plugin ID.
-3. Restart Cinema 4D, open Socket Server Control and start the listener. The new plugin uses loopback port 5556. The paired server and plugin must run as the same OS user. Each listener start replaces the key in `~/.config/cinema4d-mcp/5556.token`. Never share that file. Any process with access to the key can execute trusted Python inside Cinema 4D.
+2. With Cinema 4D closed, back up the original plugin outside its plugin directories. Put both `c4d_plugin/agent_studio.py` and `c4d_plugin/mcp_server_plugin.pyp` in the preferences plugins directory. Load only one copy. Both versions use the same plugin ID.
+3. Restart Cinema 4D. The listener starts automatically. Open **Extensions → Agent Studio** to control it. The new plugin uses loopback port 5556. The paired server and plugin must run as the same OS user. Each listener start replaces the key in `~/.config/cinema4d-mcp/5556.token`. Never share that file. Any process with access to the key can execute trusted Python inside Cinema 4D.
 4. Point the MCP client at the checkout. For example, adjust these absolute paths in Codex configuration.
 
 ```toml
@@ -19,6 +19,34 @@ tool_timeout_sec = 320
 ```
 
 To roll back, close Cinema 4D and restore the old plugin and matching MCP configuration together. The original [README](docs/UPSTREAM.md) and [usage guide](docs/USAGE_GUIDE.md) describe the upstream version.
+
+## Agent Studio for macOS
+
+Install the Codex CLI and sign in. Run this from the synced checkout to point the panel at the same server. The panel uses the local Codex app server and your account. Prompts, scene data and tool results may be sent to the model. Parallel tasks consume separate turns.
+
+```sh
+uv run --locked python - <<'PYTHON'
+from pathlib import Path
+import json, shutil, sys
+base = Path.home() / "Library/Application Support/Cinema4D-Agent-Studio"
+base.mkdir(parents=True, exist_ok=True, mode=0o700)
+codex = shutil.which("codex")
+assert codex, "Install Codex CLI first"
+(base / "runtime.json").write_text(json.dumps(dict(
+    python=sys.executable, main=str(Path("main.py").resolve()), codex=codex
+)))
+PYTHON
+```
+
+Drag the panel handle to a side dock. Enter one task per line and choose **Add tasks**. Auto assignment uses keywords. Up to three different roles can plan at once. Choose **Sequential** for one worker or **Wait for previous** for a dependency chain. Reserved selections and paused work hold their target IDs. Shared or destructive operations such as scripts require exclusive access. Protection is advisory for indirect edits, shared materials and ambiguous names.
+
+Click a role to follow its most recent target in a Perspective editor view. **Follow Codex** tracks external MCP edits. **Free view** stops tracking and **Restore view** returns to the original editor position. Navigation suspends tracking. The separate **Follow Agent** command can be added to a toolbar. Focus updates arrive at tool boundaries. A long native command can still freeze the viewport.
+
+Select a task to review events or **Send to selected** to steer or continue its thread. Pause interrupts the turn. Resume starts another turn against the current scene. Cancellation leaves existing edits intact. Changing documents pauses running tasks. After restarting Cinema 4D, old tasks are history only. A completed turn with no recorded edit is flagged for review.
+
+Use **Preview copy** to work in a duplicate before assigning tasks. **Checkpoint** saves a clone under the application support folder in `jobs`. **Open latest copy** opens the latest checkpoint across all documents. These are scene files, without external assets. Prompt history is stored locally in `jobs/history.json`. Clearing the panel leaves checkpoints and Codex sessions intact.
+
+This build uses local command and message IDs. Obtain unique Maxon IDs before wider distribution.
 
 ## Editing with multiple agents
 

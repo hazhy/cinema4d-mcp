@@ -1,6 +1,6 @@
 """
 Cinema 4D MCP Server Plugin
-Studio bridge 0.2.0 with Cinema 4D 2024.2 compatibility
+Studio bridge 0.3.0 with Cinema 4D 2024.2 compatibility
 """
 
 import c4d
@@ -196,24 +196,45 @@ class C4DSocketServer(threading.Thread):
         while not self.jobs.empty():
             self.jobs.get_nowait()[0].cancel()
 
+    def same_doc(self,a,b):
+        try:
+            return a is not None and a==b
+        except (ReferenceError,RuntimeError):
+            return False
+
     def dispatch(self, command):
         doc = c4d.documents.GetActiveDocument()
         if not doc:
             raise ValueError("No active document")
         stamp = doc.GetDirty(c4d.DIRTYFLAGS_DATA)
-        if self.document != doc or stamp != self.dirty:
+        if not self.same_doc(self.document,doc) or stamp != self.dirty:
             self.document, self.dirty = doc, stamp
             self.revision = uuid.uuid4().hex
             self._guid_to_name_registry.clear()
             self._name_to_guid_registry.clear()
-        if command["command"] not in ("get_scene_info", "list_objects", "inspect_redshift_materials"):
+        runtime=getattr(self,"studio",None)
+        task=None
+        if runtime:
+            task=runtime.get_job(command,doc)
+            info=runtime.read(command,doc,task)
+            if info is not None:
+                return dict(info,revision=self.revision)
+        write=command["command"] not in ("get_scene_info","list_objects","inspect_redshift_materials")
+        if write:
             if command.get("revision") != self.revision:
                 raise ValueError("Scene conflict. Read get_scene_info or list_objects and replan.")
+            if runtime:runtime.authorize(command,task,doc)
             # Rotate before work so even a partial failure invalidates old plans.
             self.revision = uuid.uuid4().hex
             c4d.StopAllThreads()
-        result = self._execute(command)
-        if doc == c4d.documents.GetActiveDocument():
+        if runtime and command["command"] in ("create_take","assign_layer"):
+            result=runtime.variant(doc,command)
+        else:
+            result = self._execute(command)
+        if write and runtime and self.same_doc(doc,c4d.documents.GetActiveDocument()):
+            try:runtime.activity(command,task,doc,result)
+            except Exception:record_error()
+        if self.same_doc(doc,c4d.documents.GetActiveDocument()):
             self.dirty = doc.GetDirty(c4d.DIRTYFLAGS_DATA)
         else:
             self.document = None
@@ -6761,128 +6782,263 @@ class C4DSocketServer(threading.Thread):
             }
 
 
-class SocketServerDialog(gui.GeDialog):
-    """GUI Dialog to control the server and display logs."""
+# Additional IDs are local to this installation. Reserve Maxon IDs before distribution.
+PULSE_ID = 1069871
+FOLLOW_ID = 1069872
+studio = None
+panel = None
+mounted = False
+exiting = False
+root = Path.home() / "Library/Application Support/Cinema4D-Agent-Studio"
 
-    def __init__(self):
-        super(SocketServerDialog, self).__init__()
-        self.server = None
-        self.msg_queue = queue.Queue()  # Thread-safe queue
-        self.SetTimer(100)  # Update UI at 10 Hz
 
+def record_error():
+    try:
+        with (root / "plugin-errors.log").open("a",encoding="utf8") as f:
+            traceback.print_exc(file=f)
+    except Exception:
+        traceback.print_exc()
+
+
+def boot():
+    global studio
+    if studio is None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("agent_studio", Path(__file__).with_name("agent_studio.py"))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        server = C4DSocketServer(queue.Queue())
+        studio = module.Studio(c4d, server)
+        server.start()
+    return studio
+
+
+def pulse():
+    global mounted
+    if exiting or not mounted:return
+    try:
+        st=boot()
+        if st.server.busy:return
+        st.server.pump()
+        try:st.tick()
+        except Exception:
+            if st.dirty:st.dirty=False
+            raise
+        if panel and panel.IsOpen():panel.refresh()
+    except Exception:
+        record_error()
+        if studio is None:mounted=False
+        else:studio.notice="Studio error · see plugin-errors.log"
+
+
+class Pulse(c4d.plugins.MessageData):
+    def GetTimer(self):
+        return 40 if mounted and studio and studio.follow else 150
+
+    def CoreMessage(self, event, data):
+        if event in (PLUGIN_ID,c4d.MSG_TIMER):pulse()
+        return True
+
+
+class AgentPanel(gui.GeDialog):
     def CreateLayout(self):
-        self.SetTitle("Socket Server Control")
+        try:return self.layout()
+        except Exception:
+            record_error()
+            return False
 
-        self.status_text = self.AddStaticText(
-            1002, c4d.BFH_SCALEFIT, name="Server: Offline"
-        )
-
-        self.GroupBegin(1010, c4d.BFH_SCALEFIT, 2, 1)
-        self.AddButton(1011, c4d.BFH_SCALE, name="Start Server")
-        self.AddButton(1012, c4d.BFH_SCALE, name="Stop Server")
+    def layout(self):
+        self.SetTitle("Agent Studio")
+        self.cache=None
+        self.detail=None
+        self.lookup={}
+        fill=c4d.BFH_SCALEFIT
+        def row(items):
+            self.GroupBegin(0,fill,len(items),1)
+            for number,label in items:self.AddButton(number,fill,name=label)
+            self.GroupEnd()
+        self.GroupBegin(0,fill|c4d.BFV_SCALEFIT,1,0)
+        self.GroupBorderSpace(9,8,9,8)
+        self.GroupSpace(4,3)
+        self.AddStaticText(201,fill,name="Agent Studio")
+        row([(210,"Geometry"),(211,"Materials"),(212,"Lighting"),(213,"Animation")])
+        row([(214,"Follow Codex"),(215,"Restore view"),(216,"Free view")])
+        self.AddStaticText(202,fill,name="Choose an agent above to follow")
+        self.AddSeparatorH(0)
+        self.AddStaticText(203,fill,name="Tasks")
+        self.AddComboBox(204,fill,initw=270)
+        self.AddStaticText(206,fill,name="No active work")
+        self.AddMultiLineEditText(205,fill|c4d.BFV_SCALEFIT,initw=300,inith=65,
+            style=c4d.DR_MULTILINE_READONLY|c4d.DR_MULTILINE_WORDWRAP)
+        row([(221,"Pause"),(222,"Resume / Retry"),(223,"Cancel")])
+        row([(224,"Pause all"),(225,"Resume all"),(226,"Stop all")])
+        self.AddSeparatorH(0)
+        self.AddStaticText(230,fill,name="Describe your work · one task per line")
+        self.AddMultiLineEditText(231,fill,initw=300,inith=48,style=c4d.DR_MULTILINE_WORDWRAP)
+        self.GroupBegin(0,fill,2,1)
+        for uid,labels in [(232,("Auto assign","Geometry","Materials","Lighting","Animation")),(233,("Parallel · 3","Sequential"))]:
+            self.AddComboBox(uid,fill)
+            for i,label in enumerate(labels):self.AddChild(uid,i+1,label)
         self.GroupEnd()
-
-        self.log_box = self.AddMultiLineEditText(
-            1004,
-            c4d.BFH_SCALEFIT,
-            initw=400,
-            inith=250,
-            style=c4d.DR_MULTILINE_READONLY,
-        )
-
-        self.Enable(1012, False)  # Disable "Stop" button initially
+        self.GroupBegin(0,fill,2,1)
+        self.AddCheckbox(234,fill,0,0,name="Reserve selection")
+        self.AddCheckbox(235,fill,0,0,name="Wait for previous")
+        self.GroupEnd()
+        row([(236,"Add tasks"),(237,"Send to selected")])
+        self.AddSeparatorH(0)
+        row([(246,"Inspect edits"),(247,"Preview copy"),(248,"Clear finished")])
+        row([(240,"Checkpoint"),(241,"Open latest copy"),(242,"Protect selection")])
+        row([(243,"Scene health"),(244,"Release protection"),(245,"Stop MCP")])
+        self.GroupEnd()
         return True
 
-    def CoreMessage(self, id, msg):
-        if id == PLUGIN_ID:
-            while not self.msg_queue.empty():
-                self.UpdateStatusText(self.msg_queue.get_nowait()[1])
-            if self.server:
-                self.server.pump()
-        return True
-
-    def Timer(self, msg):
-        if self.server:
-            self.server.pump()
-            if self.server.logs:
-                lines = []
-                while self.server.logs:
-                    lines.append(self.server.logs.popleft())
-                self.AppendLog("\n".join(lines))
-            if not self.server.is_alive():
-                self.StopServer()
-        return True
-
-    def DestroyWindow(self):
-        self.StopServer()
-
-    def UpdateStatusText(self, status):
-        """Update server status UI."""
-        self.SetString(1002, f"Server: {status}")
-        self.Enable(1011, status == "Offline")
-        self.Enable(1012, status == "Online")
-
-    def AppendLog(self, message):
-        """Append log messages to UI."""
-        existing_text = self.GetString(1004)
-        new_text = (existing_text + "\n" + message).strip()
-        self.SetString(1004, new_text[-16384:])
-
-    def Command(self, id, msg):
-        if id == 1011:  # Start Server button
-            self.StartServer()
+    def InitValues(self):
+        try:
+            st=boot()
+            self.SetInt32(232,1)
+            self.SetInt32(233,1 if st.limit==3 else 2)
+            self.SetBool(234,True)
+            self.refresh()
             return True
-        elif id == 1012:  # Stop Server button
-            self.StopServer()
-            return True
-        return False
+        except Exception:
+            record_error()
+            return False
 
-    def StartServer(self):
-        """Start the socket server thread."""
-        if not self.server:
-            self.server = C4DSocketServer(msg_queue=self.msg_queue)
-            self.server.start()
-            self.Enable(1011, False)
-            self.Enable(1012, True)
+    def refresh(self):
+        st=studio
+        online=st.server.running
+        running=[j for j in st.jobs if j["state"]=="Running"]
+        queued=sum(j["state"]=="Queued" for j in st.jobs)
+        j=st.selected
+        key=(online,st.notice,st.follow,tuple((k["id"],k["state"],k.get("edits",0)) for k in st.jobs),j["id"] if j else None)
+        if key!=self.cache:
+            self.cache=key
+            self.SetString(201,("●  Online" if online else "Offline")+"   /   "+(st.follow or "Free view")+"   /   5556")
+            self.SetString(202,st.notice[:76])
+            self.SetString(203,f"Tasks     {len(running)} running     {queued} queued     {len(st.jobs)} total")
+            self.SetString(206,"   /   ".join(k["role"]+" · "+str(k.get("edits",0))+" edits" for k in running) or "Ready")
+            self.SetString(245,"Stop MCP" if online else "Start MCP")
+            for i,name in enumerate(("Geometry","Materials","Lighting","Animation")):
+                self.SetString(210+i,("● " if any(k["role"]==name for k in running) else "")+name)
+            self.FreeChildren(204)
+            self.lookup={i:k for i,k in enumerate(reversed(st.jobs),1)}
+            for i,k in self.lookup.items():
+                self.AddChild(204,i,f"{k['state']} · {k['role']} · {k['prompt'][:34]}")
+            if j:self.SetInt32(204,next(i for i,k in self.lookup.items() if k is j))
+            for i in [221,222,223,237]:
+                self.Enable(i,bool(j and (i==237 or (i==221 and j['state'] in ('Running','Queued')) or
+                    (i==222 and j['state'] not in ('Running','Queued')) or (i==223 and j['state'] in ('Running','Paused','Queued')))))
+        body="Queue a task below. Click an agent to follow its edits.\n\nNo task is running." if not j else (
+            f"{j['role']}  /  {j['state']}  /  {j['scene']}\n{j['prompt']}\n\n"+"\n".join(list(reversed(j["log"][-12:]))))
+        if self.detail!=body:
+            self.SetString(205,body)
+            self.detail=body
 
-    def StopServer(self):
-        """Stop the socket server."""
-        if self.server:
-            self.server.stop()
-            self.server = None
-            self.Enable(1011, True)
-            self.Enable(1012, False)
+    def Command(self,uid,msg):
+        try:
+            st=boot()
+            doc=c4d.documents.GetActiveDocument()
+            roles=("Geometry","Materials","Lighting","Animation","Codex")
+            text=self.GetString(231).strip()
+            if uid==204:
+                st.selected=self.lookup.get(self.GetInt32(204))
+            elif 210<=uid<=214:
+                role=roles[uid-210]
+                matching=[j for j in reversed(st.jobs) if j["role"]==role]
+                if matching:st.selected=next((j for j in matching if j["state"]=="Running"),matching[0])
+                st.track(role)
+            elif uid==215:st.track(None)
+            elif uid==216:
+                st.follow=None
+                st.notice="Free view"
+            elif uid in (221,222,223):st.action({221:"pause",222:"resume",223:"cancel"}[uid])
+            elif uid in (224,225,226):
+                previous=st.selected
+                for j in st.jobs:
+                    if (uid==224 and j["state"] in ("Running","Queued")) or (uid==226 and j["state"] in ("Running","Queued","Paused")):
+                        st.finish(j,"Paused" if uid==224 else "Cancelled","Stopped by user")
+                    if uid==225 and j["state"]=="Paused" and st.server.same_doc(st.docs.get(j["id"]),doc):
+                        j["state"]="Queued"
+                        st.dirty=True
+                st.selected=previous
+            elif uid==233:st.limit=1 if self.GetInt32(233)==2 else 3
+            elif uid==236:
+                st.submit(text,("Auto",*roles)[self.GetInt32(232)-1],self.GetBool(235),self.GetBool(234))
+                self.SetString(231,"")
+            elif uid==237:
+                st.action("steer",text)
+                self.SetString(231,"")
+            elif uid==246:st.inspect(st.selected)
+            elif uid==247:st.preview()
+            elif uid==248:
+                if gui.QuestionDialog("Clear finished task history from this panel? Scene objects are kept."):
+                    keep={j["after"] for j in st.jobs if j["state"] in ("Running","Paused","Queued")}
+                    st.jobs=[j for j in st.jobs if j["state"] in ("Running","Paused","Queued") or j["id"] in keep]
+                    st.docs={j["id"]:st.docs.get(j["id"]) for j in st.jobs}
+                    st.selected=st.jobs[-1] if st.jobs else None
+                    st.dirty=True
+            elif uid in (240,241):st.checkpoint(uid==241)
+            elif uid==242:
+                st.protection(doc).update(str(o.GetGUID()) for o in doc.GetActiveObjects(0))
+                st.notice=f"Protected {len(st.protection(doc))} objects"
+            elif uid==244:
+                st.protection(doc).clear()
+                st.notice="Protection released"
+            elif uid==243:
+                gui.MessageDialog(json.dumps(st.read({"command":"scene_health"},doc,None),indent=2)[:1200])
+            elif uid==245:
+                if st.server.running:
+                    st.stop()
+                    st.server.stop()
+                elif not st.server.is_alive():
+                    st.server=C4DSocketServer(queue.Queue())
+                    st.server.studio=st
+                    st.server.start()
+            self.refresh()
+        except Exception as exc:
+            if not isinstance(exc,ValueError):record_error()
+            gui.MessageDialog(str(exc))
+        return True
 
 
-class SocketServerPlugin(c4d.plugins.CommandData):
-    """Cinema 4D Plugin Wrapper"""
+class StudioCommand(c4d.plugins.CommandData):
+    def Execute(self,doc):
+        global panel
+        if panel is None:panel=AgentPanel()
+        return panel.Open(dlgtype=c4d.DLG_TYPE_ASYNC,pluginid=PLUGIN_ID,defaultw=370,defaulth=625)
 
-    PLUGIN_ID = 1057843
-    PLUGIN_NAME = "Socket Server Plugin"
-
-    def __init__(self):
-        self.dialog = None
-
-    def Execute(self, doc):
-        if self.dialog is None:
-            self.dialog = SocketServerDialog()
-        return self.dialog.Open(
-            dlgtype=c4d.DLG_TYPE_ASYNC,
-            pluginid=self.PLUGIN_ID,
-            defaultw=400,
-            defaulth=300,
-        )
-
-    def GetState(self, doc):
-        return c4d.CMD_ENABLED
+    def RestoreLayout(self,secret):
+        global panel
+        if panel is None:panel=AgentPanel()
+        return panel.Restore(pluginid=PLUGIN_ID,secret=secret)
 
 
-if __name__ == "__main__":
-    c4d.plugins.RegisterCommandPlugin(
-        SocketServerPlugin.PLUGIN_ID,
-        SocketServerPlugin.PLUGIN_NAME,
-        0,
-        None,
-        None,
-        SocketServerPlugin(),
-    )
+class FollowCommand(c4d.plugins.CommandData):
+    def Execute(self,doc):
+        st=boot()
+        st.track(None if st.follow else (st.selected or {}).get("role","Codex"))
+        return True
+
+    def GetState(self,doc):
+        return c4d.CMD_ENABLED | (c4d.CMD_VALUE if studio and studio.follow else 0)
+
+
+def PluginMessage(event,data):
+    global exiting
+    if event==c4d.C4DPL_ENDACTIVITY:
+        exiting=True
+        if studio:
+            studio.stop()
+            studio.server.stop()
+    return True
+
+
+if __name__=="__main__":
+    try:
+        root.mkdir(parents=True,exist_ok=True)
+        mounted=True
+        c4d.plugins.RegisterCommandPlugin(PLUGIN_ID,"Agent Studio",0,None,"Queue Codex tasks and follow edits",StudioCommand())
+        c4d.plugins.RegisterCommandPlugin(FOLLOW_ID,"Follow Agent",0,None,"Toggle editor camera tracking",FollowCommand())
+        c4d.plugins.RegisterMessagePlugin(PULSE_ID,"Agent Studio Dispatcher",0,Pulse())
+    except Exception:
+        record_error()

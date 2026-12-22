@@ -6,6 +6,8 @@ import uuid
 import os
 from pathlib import Path
 
+from mcp.server.mcpserver.exceptions import ToolError
+
 from .config import C4D_HOST, C4D_PORT
 
 _revision = None
@@ -23,12 +25,13 @@ async def request(command):
         try:
             token = (directory / f"{C4D_PORT}.token").read_text()
         except FileNotFoundError:
-            raise RuntimeError("Start the matching Cinema 4D plugin first") from None
+            raise ToolError("Start the matching Cinema 4D plugin first") from None
         operation = uuid.uuid4().hex
         payload = dict(
             command,
             token=token,
             request_id=operation,
+            studio_run=os.environ.get("C4D_STUDIO_RUN", ""),
             revision=command.get("revision", _revision),
         )
         data = json.dumps(payload, allow_nan=False).encode() + b"\n"
@@ -43,7 +46,7 @@ async def request(command):
                 await writer.drain()
                 line = await reader.readline()
                 if not line:
-                    raise RuntimeError(
+                    raise ToolError(
                         f"Lost connection during {operation}. Check scene before retry."
                     )
                 reply = json.loads(line)
@@ -51,10 +54,17 @@ async def request(command):
                 writer.close()
                 await writer.wait_closed()
         if reply.get("request_id") != operation:
-            raise RuntimeError("Incompatible Cinema 4D plugin or mismatched response")
+            raise ToolError("Incompatible Cinema 4D plugin or mismatched response")
         if reply.get("error") or reply.get("status") == "error":
-            raise RuntimeError(
+            raise ToolError(
                 reply.get("error") or reply.get("message", "Command failed")
             )
-        _revision = reply["revision"]
+        # Polling progress or moving the view must never bless a stale edit plan.
+        if command["command"] not in (
+            "studio_focus",
+            "studio_changes",
+            "get_selection",
+            "scene_health",
+        ):
+            _revision = reply["revision"]
         return reply

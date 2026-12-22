@@ -577,3 +577,74 @@ def get_connection_status() -> str:
 
 
 mcp_app = mcp
+
+
+@mcp.tool()
+async def get_selection() -> dict[str, Any]:
+    """Inspect selected objects, materials, tags, timeline, active tool and take."""
+    return await request({"command": "get_selection"})
+
+
+@mcp.tool()
+async def studio_focus(activity: str, object_name: str = "") -> dict[str, Any]:
+    """Report a short progress update. Optionally focus the following editor on an existing object."""
+    return await request(
+        {
+            "command": "studio_focus",
+            "activity": activity[:180],
+            "object_name": object_name,
+        }
+    )
+
+
+@mcp.tool()
+async def studio_changes(since: int = 0) -> dict[str, Any]:
+    """List recorded MCP operations and agent task states in this document. Pass the prior cursor."""
+    return await request({"command": "studio_changes", "since": since})
+
+
+@mcp.tool()
+async def scene_health() -> dict[str, Any]:
+    """Summarize object counts, duplicate names and largest polygon meshes."""
+    return await request({"command": "scene_health"})
+
+
+@mcp.tool()
+async def execute_steps(
+    steps: Annotated[list[str], Field(min_length=1, max_length=64)],
+) -> dict[str, Any]:
+    """Run trusted, independent Python snippets in sequence, yielding the UI between them. No shared locals.
+    Prior steps remain applied if interrupted. Inspect the scene before resuming.
+    """
+    import asyncio
+
+    results = []
+    for number, source in enumerate(steps, 1):
+        result = await request(
+            {
+                "command": "execute_python",
+                "script": source,
+                "activity": f"Step {number}/{len(steps)}",
+            }
+        )
+        results.append(result["output"][:2000])
+        await asyncio.sleep(0.04)
+    return {
+        "completed": len(results),
+        "outputs": results,
+        "revision": result["revision"],
+    }
+
+
+@mcp.tool()
+async def create_take(name: str, activate: bool = False) -> dict[str, Any]:
+    """Create a child of the current take. Keep the original active unless requested."""
+    return await request({"command": "create_take", "name": name, "activate": activate})
+
+
+@mcp.tool()
+async def assign_layer(name: str, object_ids: list[str]) -> dict[str, Any]:
+    """Assign specific object IDs from list_objects to a named root layer, creating it if necessary."""
+    return await request(
+        {"command": "assign_layer", "name": name, "object_ids": object_ids}
+    )

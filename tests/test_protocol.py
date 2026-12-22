@@ -10,7 +10,19 @@ class Protocol(unittest.IsolatedAsyncioTestCase):
         async with Client(params, mode="2026-07-28") as client:
             tools = (await client.list_tools()).tools
             self.assertGreaterEqual(len(tools), 26)
-            self.assertIn("batch_transform", {tool.name for tool in tools})
+            self.assertTrue(
+                {
+                    "batch_transform",
+                    "studio_focus",
+                    "get_selection",
+                    "studio_changes",
+                    "scene_health",
+                    "execute_steps",
+                    "assign_layer",
+                    "create_take",
+                }
+                <= {tool.name for tool in tools}
+            )
             for tool in tools:
                 self.assertNotIn("ctx", tool.input_schema.get("properties", {}))
 
