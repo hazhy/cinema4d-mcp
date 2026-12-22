@@ -3059,7 +3059,7 @@ class C4DSocketServer(threading.Thread):
                     count_vec = c4d.Vector(
                         int(raw_count[0]), int(raw_count[1]), int(raw_count[2])
                     )
-                    reported_count = [int(c) for c in count_vec]
+                    reported_count = [int(count_vec.x), int(count_vec.y), int(count_vec.z)]
                 elif isinstance(raw_count, (int, float)):
                     count_vec = c4d.Vector(int(raw_count), 1, 1)
                     reported_count = [int(raw_count), 1, 1]
@@ -3145,6 +3145,12 @@ class C4DSocketServer(threading.Thread):
                     "spline": 4,
                     "honeycomb": 5,
                 }
+                # Cinema 4D 2024 uses 0 for Object, 1 for Linear and 3 for Grid.
+                if 2024000 <= c4d.GetC4DVersion() < 2025000:
+                    mode_ids.update(linear=c4d.ID_MG_MOTIONGENERATOR_MODE_LINEAR,
+                                    grid=c4d.ID_MG_MOTIONGENERATOR_MODE_GRIDARRAY,
+                                    object=c4d.ID_MG_MOTIONGENERATOR_MODE_OBJECT,
+                                    honeycomb=c4d.ID_MG_MOTIONGENERATOR_MODE_HEXARRAY)
                 mode_id = mode_ids.get(mode, 1)
 
                 doc.StartUndo()
@@ -3180,7 +3186,19 @@ class C4DSocketServer(threading.Thread):
                     raise RuntimeError("Failed to get MoGraph BaseContainer")
 
                 # --- FIXED: Use getattr for potentially missing constants ---
-                if mode == "linear":
+                if 2024000 <= c4d.GetC4DVersion() < 2025000 and mode in ("grid", "linear", "radial"):
+                    if mode == "grid":
+                        cloner[c4d.MG_GRID_MODE] = c4d.MG_GRID_MODE_PERSTEP
+                        cloner[c4d.MG_GRID_RESOLUTION] = count_vec
+                        cloner[c4d.MG_GRID_SIZE] = c4d.Vector(120)
+                    elif mode == "linear":
+                        cloner[c4d.MG_LINEAR_COUNT] = count
+                        cloner[c4d.MG_LINEAR_MODE] = c4d.MG_LINEAR_MODE_STEP
+                        cloner[c4d.MG_LINEAR_OBJECT_POSITION] = c4d.Vector(0, 120, 0)
+                    else:
+                        cloner[c4d.MG_RADIAL_COUNT] = count
+                        cloner[c4d.MG_RADIAL_RADIUS] = 200.
+                elif mode == "linear":
                     mg_bc[c4d.MG_LINEAR_COUNT] = count
                     # Use getattr for MG_LINEAR_PERSTEP, provide default vector if missing
                     perstep_id = getattr(c4d, "MG_LINEAR_PERSTEP", None)
@@ -3891,6 +3909,15 @@ class C4DSocketServer(threading.Thread):
             doc.AddUndo(c4d.UNDOTYPE_NEW, field)
             field.InsertUnder(target)
             doc.AddUndo(c4d.UNDOTYPE_CHANGE, target)
+            # Parenting alone does not make an effector sample the field.
+            if 2024000 <= c4d.GetC4DVersion() < 2025000:
+                if field_type == "spherical" and "radius" in parameters:
+                    field[1000] = float(parameters["radius"])  # 2024.2 Spherical Field Size
+                fields = target[c4d.FIELDS] or c4d.FieldList()
+                layer = c4d.modules.mograph.FieldLayer(c4d.FLfield)
+                layer.SetLinkedObject(field)
+                fields.InsertLayer(layer)
+                target[c4d.FIELDS] = fields
             doc.EndUndo()
             c4d.EventAdd()
             self.log(
@@ -6631,20 +6658,17 @@ class C4DSocketServer(threading.Thread):
 
                 bmp = c4d.bitmaps.BaseBitmap()  # Use BaseBitmap
                 if (
-                    not bmp
-                    or bmp.Init(int(width), int(height), 24) != c4d.IMAGERESULT_OK
+                    bmp is None
+                    or bmp.Init(int(width), int(height)) != c4d.IMAGERESULT_OK
                 ):  # Use int() for dimensions
                     raise MemoryError(f"Bitmap Init failed ({width}x{height})")
 
-                render_flags = (
-                    c4d.RENDERFLAGS_EXTERNAL
-                    | c4d.RENDERFLAGS_SHOWERRORS
-                    | c4d.RENDERFLAGS_NODOCUMENTCLONE
-                    | 0x00040000
-                )
+                # Render a document clone so evaluation cannot mutate the active scene.
+                settings[c4d.RDATA_FRAMEFROM] = target_time
+                settings[c4d.RDATA_FRAMETO] = target_time
                 start_time = time.time()
                 result_code = c4d.documents.RenderDocument(
-                    doc, settings, bmp, render_flags, None
+                    doc, settings, bmp, c4d.RENDERFLAGS_EXTERNAL
                 )
                 render_duration = time.time() - start_time
 
