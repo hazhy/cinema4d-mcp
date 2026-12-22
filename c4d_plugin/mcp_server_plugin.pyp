@@ -6840,205 +6840,490 @@ class Pulse(c4d.plugins.MessageData):
         return True
 
 
+# The HUD and the dock share the same commands, imagery and toggle state.
+VIEWS = (
+    (FOLLOW_ID, "follow", "Follow Agent", "Follow edits or release the view"),
+    (1069873, "next", "Next Agent", "Cycle agents in this document"),
+    (1069874, "camera", "Agent Camera", "Toggle camera pose and object tracking"),
+    (1069875, "restore", "Restore Agent View", "Return to the original view"),
+)
+ART = {
+    "follow": [
+        "8 3 3 3 3 8",
+        "16 3 21 3 21 8",
+        "3 16 3 21 8 21",
+        "16 21 21 21 21 16",
+        "12 8 16 12 12 16 8 12 12 8",
+    ],
+    "next": ["4 6 10 12 4 18", "13 6 19 12 13 18"],
+    "camera": ["3 6 15 6 15 18 3 18 3 6", "15 10 21 6 21 18 15 14"],
+    "restore": ["3 5 3 12 10 12", "3 12 6 6 12 4 18 6 21 12 18 18 12 20 7 18"],
+    "pause": ["8 5 8 19", "16 5 16 19"],
+    "resume": ["6 4 19 12 6 20 6 4"],
+    "cancel": ["5 5 19 19", "19 5 5 19"],
+    "options": [
+        "3 7 8 7",
+        "12 7 21 7",
+        "8 4 8 10 12 10 12 4 8 4",
+        "3 17 13 17",
+        "17 17 21 17",
+        "13 14 13 20 17 20 17 14 13 14",
+    ],
+    "reply": ["10 4 3 11 10 18", "3 11 15 11 19 13 21 18"],
+    "studio": [
+        "3 4 21 4 21 17 12 17 6 21 6 17 3 17 3 4",
+        "7 9 10 11 7 13",
+        "13 13 17 13",
+    ],
+}
+BITMAPS = {}
+
+
+def icon(name, active=False):
+    try:
+        return draw_icon(name, active)
+    except Exception:
+        record_error()
+        return None
+
+
+def draw_icon(name, active=False):
+    key = (name, active)
+    if key not in BITMAPS:
+        bmp = c4d.bitmaps.BaseBitmap()
+        bmp.Init(48, 48, 24)
+        alpha = bmp.AddChannel(True, True)
+        if alpha is None:
+            raise RuntimeError("Missing alpha channel")
+        rgb = (72, 191, 255) if active else (199, 204, 213)
+        pixels = {}
+        for path in ART[name]:
+            coords = list(map(int, path.split()))
+            for i in range(0, len(coords) - 2, 2):
+                a, b, c, d = coords[i : i + 4]
+                dx, dy = c - a, d - b
+                for x in range(max(0, 2 * min(a, c) - 3), min(48, 2 * max(a, c) + 3)):
+                    for y in range(
+                        max(0, 2 * min(b, d) - 3), min(48, 2 * max(b, d) + 3)
+                    ):
+                        u, v = (x + 0.5) / 2 - a, (y + 0.5) / 2 - b
+                        t = max(0, min(1, (u * dx + v * dy) / (dx * dx + dy * dy)))
+                        opacity = max(
+                            0, min(1, 2.4 - 2 * math.hypot(u - t * dx, v - t * dy))
+                        )
+                        pixels[x, y] = max(pixels.get((x, y), 0), int(255 * opacity))
+        for x in range(48):
+            for y in range(48):
+                bmp.SetPixel(x, y, *rgb)
+                bmp.SetAlphaPixel(alpha, x, y, pixels.get((x, y), 0))
+        BITMAPS[key] = bmp
+    return BITMAPS[key]
+
+
+def badge(jobs):
+    live = sum(j["state"] == "Running" for j in jobs)
+    waiting = sum(j["state"] == "Queued" for j in jobs)
+    review = sum(j["state"] in ("Blocked", "Review", "Failed") for j in jobs)
+    title = "Agent Studio"
+    if live:
+        title += f"  ● {live}"
+    if waiting:
+        title += f"  +{waiting}"
+    if review:
+        title += f"  !{review}"
+    return title
+
+
+def checked(st, action):
+    return bool(
+        st
+        and st.follow
+        and action == ("camera" if st.camera_target is not None else "follow")
+    )
+
+
 class AgentPanel(gui.GeDialog):
     def CreateLayout(self):
-        try:return self.layout()
+        try:
+            return self.layout()
         except Exception:
             record_error()
             return False
 
+    def tool(self, uid, name, tip):
+        config = c4d.BaseContainer()
+        config[c4d.BITMAPBUTTON_BUTTON] = True
+        config[c4d.BITMAPBUTTON_TOOLTIP] = tip
+        config[c4d.BITMAPBUTTON_FORCE_SIZE] = 20
+        item = self.AddCustomGui(
+            uid, c4d.CUSTOMGUI_BITMAPBUTTON, "", c4d.BFH_CENTER, 24, 24, config
+        )
+        if item is not None:
+            bitmap = icon(name)
+            if bitmap is not None:
+                item.SetImage(bitmap)
+            self.icons[uid] = item
+
     def layout(self):
         self.SetTitle("Agent Studio")
-        self.cache=None
-        self.detail=None
-        self.lookup={}
-        fill=c4d.BFH_SCALEFIT
-        def row(items):
-            self.GroupBegin(0,fill,len(items),1)
-            for number,label in items:self.AddButton(number,fill,name=label)
-            self.GroupEnd()
-        self.GroupBegin(0,fill|c4d.BFV_SCALEFIT,1,0)
-        self.GroupBorderSpace(9,8,9,8)
-        self.GroupSpace(4,3)
-        self.AddStaticText(201,fill,name="Agent Studio")
-        row([(210,"Geometry"),(211,"Materials"),(212,"Lighting"),(213,"Animation")])
-        row([(214,"Follow Codex"),(215,"Restore view"),(216,"Free view")])
-        self.AddStaticText(202,fill,name="Choose an agent above to follow")
-        self.AddSeparatorH(0)
-        self.AddStaticText(203,fill,name="Tasks")
-        self.AddComboBox(204,fill,initw=270)
-        self.AddStaticText(206,fill,name="No active work")
-        self.AddMultiLineEditText(205,fill|c4d.BFV_SCALEFIT,initw=300,inith=65,
-            style=c4d.DR_MULTILINE_READONLY|c4d.DR_MULTILINE_WORDWRAP)
-        row([(221,"Pause"),(222,"Resume / Retry"),(223,"Cancel")])
-        row([(224,"Pause all"),(225,"Resume all"),(226,"Stop all")])
-        self.AddSeparatorH(0)
-        self.AddStaticText(230,fill,name="Describe your work · one task per line")
-        self.AddMultiLineEditText(231,fill,initw=300,inith=48,style=c4d.DR_MULTILINE_WORDWRAP)
-        self.GroupBegin(0,fill,2,1)
-        for uid,labels in [(232,("Auto assign","Geometry","Materials","Lighting","Animation")),(233,("Parallel · 3","Sequential"))]:
-            self.AddComboBox(uid,fill)
-            for i,label in enumerate(labels):self.AddChild(uid,i+1,label)
+        self.cache = self.detail = self.title = self.status = None
+        self.lookup = {}
+        self.icons = {}
+        fill = c4d.BFH_SCALEFIT
+        self.GroupBegin(0, fill | c4d.BFV_SCALEFIT, 1, 0)
+        self.GroupBorderSpace(6, 5, 6, 5)
+        self.GroupSpace(3, 3)
+        self.GroupBegin(0, fill, 6, 1)
+        self.AddComboBox(209, fill, initw=92)
+        for i, (_, name, _, tip) in enumerate(VIEWS):
+            self.tool(250 + i, name, tip)
+        self.tool(254, "options", "Queue, scene and connection settings")
         self.GroupEnd()
-        self.GroupBegin(0,fill,2,1)
-        self.AddCheckbox(234,fill,0,0,name="Reserve selection")
-        self.AddCheckbox(235,fill,0,0,name="Wait for previous")
-        self.GroupEnd()
-        row([(236,"Add tasks"),(237,"Send to selected")])
+        self.AddStaticText(202, fill, name="Ready")
         self.AddSeparatorH(0)
-        row([(246,"Inspect edits"),(247,"Preview copy"),(248,"Clear finished")])
-        row([(240,"Checkpoint"),(241,"Open latest copy"),(242,"Protect selection")])
-        row([(243,"Scene health"),(244,"Release protection"),(245,"Stop MCP")])
+        self.GroupBegin(0, fill, 4, 1)
+        self.AddComboBox(204, fill, initw=120)
+        self.tool(221, "pause", "Pause task")
+        self.tool(222, "resume", "Resume or retry task")
+        self.tool(223, "cancel", "Cancel task and keep applied edits")
+        self.GroupEnd()
+        self.AddMultiLineEditText(
+            205,
+            fill | c4d.BFV_SCALEFIT,
+            initw=200,
+            inith=45,
+            style=c4d.DR_MULTILINE_READONLY | c4d.DR_MULTILINE_WORDWRAP,
+        )
+        self.AddMultiLineEditText(
+            231, fill, initw=200, inith=38, style=c4d.DR_MULTILINE_WORDWRAP
+        )
+        self.GroupBegin(0, fill, 4, 1)
+        for uid, labels in [
+            (232, ("Auto", "Geometry", "Materials", "Lighting", "Animation")),
+            (233, ("Parallel", "Serial")),
+        ]:
+            self.AddComboBox(uid, fill)
+            for i, label in enumerate(labels):
+                self.AddChild(uid, i + 1, label)
+        self.tool(237, "reply", "Send input to the selected task")
+        self.AddButton(236, fill, name="Queue")
+        self.GroupEnd()
         self.GroupEnd()
         return True
 
     def InitValues(self):
         try:
-            st=boot()
-            self.SetInt32(232,1)
-            self.SetInt32(233,1 if st.limit==3 else 2)
-            self.SetBool(234,True)
+            st = boot()
+            self.reserve = True
+            self.chain = False
+            self.SetInt32(232, 1)
+            self.SetInt32(233, 1 if st.limit == 3 else 2)
             self.refresh()
             return True
         except Exception:
             record_error()
             return False
 
-    def refresh(self):
-        st=studio
-        online=st.server.running
-        running=[j for j in st.jobs if j["state"]=="Running"]
-        queued=sum(j["state"]=="Queued" for j in st.jobs)
-        j=st.selected
-        key=(online,st.notice,st.follow,tuple((k["id"],k["state"],k.get("edits",0)) for k in st.jobs),j["id"] if j else None)
-        if key!=self.cache:
-            self.cache=key
-            self.SetString(201,("●  Online" if online else "Offline")+"   /   "+(st.follow or "Free view")+"   /   5556")
-            self.SetString(202,st.notice[:76])
-            self.SetString(203,f"Tasks     {len(running)} running     {queued} queued     {len(st.jobs)} total")
-            self.SetString(206,"   /   ".join(k["role"]+" · "+str(k.get("edits",0))+" edits" for k in running) or "Ready")
-            self.SetString(245,"Stop MCP" if online else "Start MCP")
-            for i,name in enumerate(("Geometry","Materials","Lighting","Animation")):
-                self.SetString(210+i,("● " if any(k["role"]==name for k in running) else "")+name)
-            self.FreeChildren(204)
-            self.lookup={i:k for i,k in enumerate(reversed(st.jobs),1)}
-            for i,k in self.lookup.items():
-                self.AddChild(204,i,f"{k['state']} · {k['role']} · {k['prompt'][:34]}")
-            if j:self.SetInt32(204,next(i for i,k in self.lookup.items() if k is j))
-            for i in [221,222,223,237]:
-                self.Enable(i,bool(j and (i==237 or (i==221 and j['state'] in ('Running','Queued')) or
-                    (i==222 and j['state'] not in ('Running','Queued')) or (i==223 and j['state'] in ('Running','Paused','Queued')))))
-        body="Queue a task below. Click an agent to follow its edits.\n\nNo task is running." if not j else (
-            f"{j['role']}  /  {j['state']}  /  {j['scene']}\n{j['prompt']}\n\n"+"\n".join(list(reversed(j["log"][-12:]))))
-        if self.detail!=body:
-            self.SetString(205,body)
-            self.detail=body
+    def options(self, st):
+        menu = c4d.BaseContainer()
+        for uid, label in [
+            (234, "Reserve selection" + ("&c&" if self.reserve else "")),
+            (235, "Wait for previous" + ("&c&" if self.chain else "")),
+            (0, ""),
+            (246, "Inspect edits"),
+            (224, "Pause all"),
+            (225, "Resume all"),
+            (226, "Stop all"),
+            (248, "Clear finished"),
+            (0, ""),
+            (247, "Preview copy"),
+            (240, "Checkpoint"),
+            (241, "Open latest copy"),
+            (242, "Protect selection"),
+            (244, "Release protection"),
+            (243, "Scene health"),
+            (0, ""),
+            (245, "Stop MCP" if st.server.running else "Start MCP"),
+        ]:
+            menu.InsData(1000000 + uid if uid else 0, label)
+        return (
+            gui.ShowPopupDialog(cd=self, bc=menu, x=c4d.MOUSEPOS, y=c4d.MOUSEPOS)
+            - 1000000
+        )
 
-    def Command(self,uid,msg):
+    def refresh(self):
+        st = studio
+        doc = c4d.documents.GetActiveDocument()
+        j = st.selected
+        title = badge(st.jobs)
+        if title != self.title:
+            self.SetTitle(title)
+            self.title = title
+        active = st.active_roles(doc)
+        role = st.view_role(doc)
+        status = (
+            "Offline" if not st.server.running else st.notice.replace("\n", " ")[:46]
+        )
+        # Some saved layouts keep the command name as their tab caption.
+        counts = title.removeprefix("Agent Studio").strip()
+        if counts:
+            status = counts + "    " + status
+        if status != self.status:
+            self.SetString(202, status)
+            self.status = status
+        key = (
+            role,
+            tuple(active),
+            st.follow,
+            st.camera_target is not None,
+            tuple((k["id"], k["state"]) for k in st.jobs),
+            j["id"] if j else None,
+        )
+        if key != self.cache:
+            self.cache = key
+            self.FreeChildren(209)
+            for i, name in enumerate(
+                ("Geometry", "Materials", "Lighting", "Animation", "Codex"), 1
+            ):
+                self.AddChild(209, i, ("● " if name in active else "") + name)
+                if role == name:
+                    self.SetInt32(209, i)
+            for i, (_, name, _, _) in enumerate(VIEWS):
+                if 250 + i in self.icons:
+                    bitmap = icon(name, checked(st, name))
+                    if bitmap is not None:
+                        self.icons[250 + i].SetImage(bitmap)
+            self.FreeChildren(204)
+            self.lookup = {i: k for i, k in enumerate(reversed(st.jobs), 1)}
+            if not self.lookup:
+                self.AddChild(204, 1, "No tasks")
+                self.SetInt32(204, 1)
+            for i, k in self.lookup.items():
+                self.AddChild(
+                    204, i, f"{k['state']} · {k['role']} · {k['prompt'][:26]}"
+                )
+                if k is j:
+                    self.SetInt32(204, i)
+            self.Enable(204, bool(self.lookup))
+            for i in [221, 222, 223, 237]:
+                self.Enable(
+                    i,
+                    bool(
+                        j
+                        and (
+                            i == 237
+                            or (i == 221 and j["state"] in ("Running", "Queued"))
+                            or (i == 222 and j["state"] not in ("Running", "Queued"))
+                            or (
+                                i == 223
+                                and j["state"] in ("Running", "Paused", "Queued")
+                            )
+                        )
+                    ),
+                )
+        body = (
+            "Enter one task per line below.\nChoose Queue to start.\n\nPick an agent above to follow its edits."
+            if not j
+            else (
+                f"{j['role']}  ·  {j['state']}  ·  {j.get('edits', 0)} edits\n{j['prompt']}\n\n"
+                + "\n".join(reversed(j["log"][-12:]))
+            )
+        )
+        if self.detail != body:
+            self.SetString(205, body)
+            self.detail = body
+
+    def Command(self, uid, msg):
         try:
-            st=boot()
-            doc=c4d.documents.GetActiveDocument()
-            roles=("Geometry","Materials","Lighting","Animation","Codex")
-            text=self.GetString(231).strip()
-            if uid==204:
-                st.selected=self.lookup.get(self.GetInt32(204))
-            elif 210<=uid<=214:
-                role=roles[uid-210]
-                matching=[j for j in reversed(st.jobs) if j["role"]==role]
-                if matching:st.selected=next((j for j in matching if j["state"]=="Running"),matching[0])
-                st.track(role)
-            elif uid==215:st.track(None)
-            elif uid==216:
-                st.follow=None
-                st.notice="Free view"
-            elif uid in (221,222,223):st.action({221:"pause",222:"resume",223:"cancel"}[uid])
-            elif uid in (224,225,226):
-                previous=st.selected
+            st = boot()
+            doc = c4d.documents.GetActiveDocument()
+            roles = ("Geometry", "Materials", "Lighting", "Animation", "Codex")
+            text = self.GetString(231).strip()
+            if uid == 254:
+                uid = self.options(st)
+                if uid <= 0:
+                    return True
+            if uid == 234:
+                self.reserve = not self.reserve
+            elif uid == 235:
+                self.chain = not self.chain
+            elif uid == 204:
+                st.selected = self.lookup.get(self.GetInt32(204))
+                st.last_role = None
+                if (
+                    st.follow
+                    and st.selected
+                    and st.server.same_doc(st.docs.get(st.selected["id"]), doc)
+                ):
+                    st.track(st.selected["role"])
+            elif uid == 209:
+                index = self.GetInt32(209)
+                if 1 <= index <= len(roles):
+                    st.choose_role(doc, roles[index - 1])
+            elif 250 <= uid <= 253:
+                st.viewport(VIEWS[uid - 250][1])
+            elif 210 <= uid <= 214:
+                st.choose_role(doc, roles[uid - 210])
+            elif uid == 215:
+                st.track(None)
+            elif uid == 216:
+                st.follow = None
+                st.notice = "Free view"
+            elif uid in (221, 222, 223):
+                st.action({221: "pause", 222: "resume", 223: "cancel"}[uid])
+            elif uid in (224, 225, 226):
+                previous = st.selected
                 for j in st.jobs:
-                    if (uid==224 and j["state"] in ("Running","Queued")) or (uid==226 and j["state"] in ("Running","Queued","Paused")):
-                        st.finish(j,"Paused" if uid==224 else "Cancelled","Stopped by user")
-                    if uid==225 and j["state"]=="Paused" and st.server.same_doc(st.docs.get(j["id"]),doc):
-                        j["state"]="Queued"
-                        st.dirty=True
-                st.selected=previous
-            elif uid==233:st.limit=1 if self.GetInt32(233)==2 else 3
-            elif uid==236:
-                st.submit(text,("Auto",*roles)[self.GetInt32(232)-1],self.GetBool(235),self.GetBool(234))
-                self.SetString(231,"")
-            elif uid==237:
-                st.action("steer",text)
-                self.SetString(231,"")
-            elif uid==246:st.inspect(st.selected)
-            elif uid==247:st.preview()
-            elif uid==248:
-                if gui.QuestionDialog("Clear finished task history from this panel? Scene objects are kept."):
-                    keep={j["after"] for j in st.jobs if j["state"] in ("Running","Paused","Queued")}
-                    st.jobs=[j for j in st.jobs if j["state"] in ("Running","Paused","Queued") or j["id"] in keep]
-                    st.docs={j["id"]:st.docs.get(j["id"]) for j in st.jobs}
-                    st.selected=st.jobs[-1] if st.jobs else None
-                    st.dirty=True
-            elif uid in (240,241):st.checkpoint(uid==241)
-            elif uid==242:
-                st.protection(doc).update(str(o.GetGUID()) for o in doc.GetActiveObjects(0))
-                st.notice=f"Protected {len(st.protection(doc))} objects"
-            elif uid==244:
+                    if (uid == 224 and j["state"] in ("Running", "Queued")) or (
+                        uid == 226 and j["state"] in ("Running", "Queued", "Paused")
+                    ):
+                        st.finish(
+                            j,
+                            "Paused" if uid == 224 else "Cancelled",
+                            "Stopped by user",
+                        )
+                    if (
+                        uid == 225
+                        and j["state"] == "Paused"
+                        and st.server.same_doc(st.docs.get(j["id"]), doc)
+                    ):
+                        j["state"] = "Queued"
+                        st.dirty = True
+                st.selected = previous
+            elif uid == 233:
+                st.limit = 1 if self.GetInt32(233) == 2 else 3
+            elif uid == 236:
+                st.submit(
+                    text,
+                    ("Auto", *roles)[self.GetInt32(232) - 1],
+                    self.chain,
+                    self.reserve,
+                )
+                self.SetString(231, "")
+            elif uid == 237:
+                st.action("steer", text)
+                self.SetString(231, "")
+            elif uid == 246:
+                st.inspect(st.selected)
+            elif uid == 247:
+                st.preview()
+            elif uid == 248:
+                if gui.QuestionDialog(
+                    "Clear finished task history from this panel? Scene objects are kept."
+                ):
+                    keep = {
+                        j["after"]
+                        for j in st.jobs
+                        if j["state"] in ("Running", "Paused", "Queued")
+                    }
+                    st.jobs = [
+                        j
+                        for j in st.jobs
+                        if j["state"] in ("Running", "Paused", "Queued")
+                        or j["id"] in keep
+                    ]
+                    st.docs = {j["id"]: st.docs.get(j["id"]) for j in st.jobs}
+                    st.selected = st.jobs[-1] if st.jobs else None
+                    st.dirty = True
+            elif uid in (240, 241):
+                st.checkpoint(uid == 241)
+            elif uid == 242:
+                st.protection(doc).update(
+                    str(o.GetGUID()) for o in doc.GetActiveObjects(0)
+                )
+                st.notice = f"Protected {len(st.protection(doc))} objects"
+            elif uid == 244:
                 st.protection(doc).clear()
-                st.notice="Protection released"
-            elif uid==243:
-                gui.MessageDialog(json.dumps(st.read({"command":"scene_health"},doc,None),indent=2)[:1200])
-            elif uid==245:
+                st.notice = "Protection released"
+            elif uid == 243:
+                gui.MessageDialog(
+                    json.dumps(
+                        st.read({"command": "scene_health"}, doc, None), indent=2
+                    )[:1200]
+                )
+            elif uid == 245:
                 if st.server.running:
                     st.stop()
                     st.server.stop()
                 elif not st.server.is_alive():
-                    st.server=C4DSocketServer(queue.Queue())
-                    st.server.studio=st
+                    st.server = C4DSocketServer(queue.Queue())
+                    st.server.studio = st
                     st.server.start()
             self.refresh()
         except Exception as exc:
-            if not isinstance(exc,ValueError):record_error()
+            if not isinstance(exc, ValueError):
+                record_error()
             gui.MessageDialog(str(exc))
         return True
 
 
 class StudioCommand(c4d.plugins.CommandData):
-    def Execute(self,doc):
+    def Execute(self, doc):
         global panel
-        if panel is None:panel=AgentPanel()
-        return panel.Open(dlgtype=c4d.DLG_TYPE_ASYNC,pluginid=PLUGIN_ID,defaultw=370,defaulth=625)
+        if panel is None:
+            panel = AgentPanel()
+        return panel.Open(
+            dlgtype=c4d.DLG_TYPE_ASYNC, pluginid=PLUGIN_ID, defaultw=310, defaulth=365
+        )
 
-    def RestoreLayout(self,secret):
+    def RestoreLayout(self, secret):
         global panel
-        if panel is None:panel=AgentPanel()
-        return panel.Restore(pluginid=PLUGIN_ID,secret=secret)
+        if panel is None:
+            panel = AgentPanel()
+        return panel.Restore(pluginid=PLUGIN_ID, secret=secret)
 
 
-class FollowCommand(c4d.plugins.CommandData):
-    def Execute(self,doc):
-        st=boot()
-        st.track(None if st.follow else (st.selected or {}).get("role","Codex"))
+class ViewCommand(c4d.plugins.CommandData):
+    def __init__(self, action):
+        super().__init__()
+        self.action = action
+
+    def Execute(self, doc):
+        st = boot()
+        st.viewport(self.action)
+        if panel and panel.IsOpen():
+            panel.refresh()
+        if (
+            self.action == "camera" and not st.camera_target and not st.follow
+        ) or st.notice.startswith(
+            ("Select a camera", "Use a Perspective", "No agent edits")
+        ):
+            c4d.StatusSetText(st.notice)
+        c4d.EventAdd()
         return True
 
-    def GetState(self,doc):
-        return c4d.CMD_ENABLED | (c4d.CMD_VALUE if studio and studio.follow else 0)
+    def GetState(self, doc):
+        return c4d.CMD_ENABLED | (c4d.CMD_VALUE if checked(studio, self.action) else 0)
 
 
-def PluginMessage(event,data):
+def PluginMessage(event, data):
     global exiting
-    if event==c4d.C4DPL_ENDACTIVITY:
-        exiting=True
+    if event == c4d.C4DPL_ENDACTIVITY:
+        exiting = True
         if studio:
             studio.stop()
             studio.server.stop()
     return True
 
 
-if __name__=="__main__":
+if __name__ == "__main__":
     try:
-        root.mkdir(parents=True,exist_ok=True)
-        mounted=True
-        c4d.plugins.RegisterCommandPlugin(PLUGIN_ID,"Agent Studio",0,None,"Queue Codex tasks and follow edits",StudioCommand())
-        c4d.plugins.RegisterCommandPlugin(FOLLOW_ID,"Follow Agent",0,None,"Toggle editor camera tracking",FollowCommand())
-        c4d.plugins.RegisterMessagePlugin(PULSE_ID,"Agent Studio Dispatcher",0,Pulse())
+        root.mkdir(parents=True, exist_ok=True)
+        mounted = True
+        c4d.plugins.RegisterCommandPlugin(
+            PLUGIN_ID,
+            "Agent Studio",
+            0,
+            icon("studio"),
+            "Queue Codex tasks and follow edits",
+            StudioCommand(),
+        )
+        for number, action, label, tip in VIEWS:
+            c4d.plugins.RegisterCommandPlugin(
+                number, label, 0, icon(action), tip, ViewCommand(action)
+            )
+        c4d.plugins.RegisterMessagePlugin(
+            PULSE_ID, "Agent Studio Dispatcher", 0, Pulse()
+        )
     except Exception:
         record_error()

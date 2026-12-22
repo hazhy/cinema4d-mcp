@@ -330,6 +330,9 @@ class Studio:
         self.goal = None
         self.last_move = 0
         self.focuses = {}
+        self.agent_cameras = {}
+        self.last_role = None
+        self.camera_target = None
         self.locked = {}
         self.current = None
         self.serial = 0
@@ -385,6 +388,8 @@ class Studio:
             self.jobs.append(item)
             self.docs[item["id"]] = doc
             self.selected = prior = item
+            if not self.follow:
+                self.last_role = None
         self.dirty = True
         self.notice = f"Added {len(tasks)} task(s)"
         self.persist()
@@ -603,6 +608,19 @@ class Studio:
             ids = {str(o.GetGUID()) for o in doc.GetActiveObjects(0)}
         if ids:
             self.focuses[owner] = (doc, ids)
+            if name in ("create_camera", "animate_camera"):
+                for candidate in self.server._iter_scene_objects(doc.GetFirstObject()):
+                    if str(candidate.GetGUID()) in ids and candidate.CheckType(
+                        c4d.Ocamera
+                    ):
+                        self.agent_cameras[owner] = candidate
+                        if (
+                            self.follow == owner
+                            and self.camera_target is not None
+                            and not self.camera_pinned
+                        ):
+                            self.camera_target = candidate
+                        break
             if j and name != "studio_focus":
                 j["targets"] = list(set(j["targets"]) | ids)
                 j["touched"] = list(set(j.get("touched", [])) | ids)
@@ -787,7 +805,80 @@ class Studio:
                 raise ValueError("Checkpoint failed")
             self.notice = "Saved " + path.name
 
+    def active_roles(self, doc):
+        return list(
+            dict.fromkeys(
+                j["role"]
+                for j in self.jobs
+                if j["state"] == "Running" and same(self.docs.get(j["id"]), doc)
+            )
+        )
+
+    def view_role(self, doc):
+        if self.follow:
+            return self.follow
+        if self.last_role and same(self.last_role[0], doc):
+            return self.last_role[1]
+        if self.selected and same(self.docs.get(self.selected["id"]), doc):
+            return self.selected["role"]
+        return next(iter(self.active_roles(doc)), "Codex")
+
+    def choose_role(self, doc, role):
+        matches = [
+            j
+            for j in reversed(self.jobs)
+            if j["role"] == role and same(self.docs.get(j["id"]), doc)
+        ]
+        if matches:
+            self.selected = next(
+                (j for j in matches if j["state"] == "Running"), matches[0]
+            )
+        self.track(role)
+
+    def viewport(self, action):
+        doc = c4d.documents.GetActiveDocument()
+        role = self.view_role(doc)
+        if action == "restore":
+            self.track(None)
+        elif action == "follow":
+            if self.follow and not self.camera_target:
+                self.follow = None
+                self.notice = "Free view"
+            else:
+                self.track(role)
+        elif action == "next":
+            roles = self.active_roles(doc)
+            for key, (source, _) in self.focuses.items():
+                if same(doc, source) and key not in roles:
+                    roles.append(key)
+            if not roles:
+                self.notice = "No agent edits in this scene"
+                return
+            index = roles.index(role) + 1 if role in roles else 0
+            self.choose_role(doc, roles[index % len(roles)])
+        elif action == "camera":
+            if self.follow and self.camera_target:
+                self.track(role)
+                return
+            target = doc.GetActiveObject()
+            if not target or not target.CheckType(c4d.Ocamera):
+                target = self.agent_cameras.get(role)
+            try:
+                valid = target is not None and same(target.GetDocument(), doc)
+            except (ReferenceError, RuntimeError):
+                valid = False
+            if not valid:
+                self.notice = "Select a camera or let the agent create one"
+                return
+            self.track(role)
+            if self.follow:
+                self.camera_target = target
+                self.camera_pinned = same(target, doc.GetActiveObject())
+                self.notice = "Camera pose · " + target.GetName()
+
     def track(self, role):
+        self.camera_target = None
+        self.camera_pinned = False
         doc = c4d.documents.GetActiveDocument()
         bd = doc.GetActiveBaseDraw()
         if not role:
@@ -815,6 +906,7 @@ class Studio:
         self.follow_cache = None
         self.last_matrix = bd.GetEditorCamera().GetMg()
         self.follow = role
+        self.last_role = (doc, role)
         self.goal = None
         self.last_move = 0
         self.notice = "Following " + role
@@ -854,11 +946,36 @@ class Studio:
             return
         camera = bd.GetEditorCamera()
         m = camera.GetMg()
-        if (m.off - self.last_matrix.off).GetLength() > 0.001 or (
-            m.v3 - self.last_matrix.v3
-        ).GetLength() > 0.0001:
+        if (
+            (m.off - self.last_matrix.off).GetLength() > 0.001
+            or (m.v1 - self.last_matrix.v1).GetLength() > 0.0001
+            or (m.v3 - self.last_matrix.v3).GetLength() > 0.0001
+        ):
             self.follow = None
             self.notice = "Manual view · click an agent to resume"
+            return
+        if self.camera_target is not None:
+            try:
+                target = self.camera_target
+                if not same(target.GetDocument(), doc):
+                    raise ReferenceError
+                pose = target.GetMg()
+            except (ReferenceError, RuntimeError):
+                self.camera_target = self.follow = None
+                self.notice = "Camera removed · free view"
+                return
+            if any(
+                (a - b).GetLength() > 0.0001
+                for a, b in (
+                    (pose.off, m.off),
+                    (pose.v1, m.v1),
+                    (pose.v2, m.v2),
+                    (pose.v3, m.v3),
+                )
+            ):
+                camera.SetMg(pose)
+                self.last_matrix = camera.GetMg()
+                c4d.EventAdd()
             return
         focus = self.focuses.get(self.follow)
         if not focus or not same(focus[0], doc):

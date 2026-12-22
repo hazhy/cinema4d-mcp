@@ -38,11 +38,20 @@ assert codex, "Install Codex CLI first"
 PYTHON
 ```
 
-Drag the panel handle to a side dock. Enter one task per line and choose **Add tasks**. Auto assignment uses keywords. Up to three different roles can plan at once. Choose **Sequential** for one worker or **Wait for previous** for a dependency chain. Reserved selections and paused work hold their target IDs. Shared or destructive operations such as scripts require exclusive access. Protection is advisory for indirect edits, shared materials and ambiguous names.
+Drag the panel handle beside **Objects** and **Takes** until the tab insertion marker appears. Use the sliders icon for queue, scene and connection options. The title and status line show ● running, + queued and ! needing review. Enter one task per line and choose **Queue**. Auto assignment uses keywords. Up to three different roles can plan at once. Choose **Serial** for one worker or **Wait for previous** for a dependency chain. Reserved selections and paused work hold their target IDs. Shared or destructive operations such as scripts require exclusive access. Protection is advisory for indirect edits, shared materials and ambiguous names.
 
-Click a role to follow its most recent target in a Perspective editor view. **Follow Codex** tracks external MCP edits. **Free view** stops tracking and **Restore view** returns to the original editor position. Navigation suspends tracking. The separate **Follow Agent** command can be added to a toolbar. Focus updates arrive at tool boundaries. A long native command can still freeze the viewport.
+Choose a role in the upper menu for its latest edit, or Codex for external edits. In a Perspective editor view with Default Camera, use the icons from left to right. To add them directly to the viewport, drag each command from the [Command Manager](https://help.maxon.net/c4d/2024/en-us/Content/html/5224.html) into the editor as a HUD command. Placement and layout saving are manual.
 
-Select a task to review events or **Send to selected** to steer or continue its thread. Pause interrupts the turn. Resume starts another turn against the current scene. Cancellation leaves existing edits intact. Changing documents pauses running tasks. After restarting Cinema 4D, old tasks are history only. A completed turn with no recorded edit is flagged for review.
+| Icon | Command | Effect |
+| --- | --- | --- |
+| Target | Follow Agent | Track the selected role or release the editor view. |
+| Double arrow | Next Agent | Cycle running roles and recent targets in this document. |
+| Camera | Agent Camera | Mirror the pose of a selected camera or the role’s latest created or animated camera. Click again for object tracking. Lens settings stay unchanged. |
+| Return | Restore Agent View | Return to the original editor pose. |
+
+Manual navigation suspends tracking. Focus updates arrive at tool boundaries. A long native command can still freeze the viewport.
+
+Select a task to review events or use the reply arrow to steer or continue its thread. Pause interrupts the turn. Resume starts another turn against the current scene. Cancellation leaves existing edits intact. Changing documents pauses running tasks. After restarting Cinema 4D, old tasks are history only. A completed turn with no recorded edit is flagged for review.
 
 Use **Preview copy** to work in a duplicate before assigning tasks. **Checkpoint** saves a clone under the application support folder in `jobs`. **Open latest copy** opens the latest checkpoint across all documents. These are scene files, without external assets. Prompt history is stored locally in `jobs/history.json`. Clearing the panel leaves checkpoints and Codex sessions intact.
 

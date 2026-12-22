@@ -97,3 +97,92 @@ class StudioTests(unittest.TestCase):
         self.server._iter_scene_objects.assert_called_once()
         obj.GetDocument.side_effect = ReferenceError()
         self.assertEqual(self.st.focus_objects(self.doc, focus), [])
+
+    def test_cycle_ignores_other_documents_and_toggle_keeps_role(self):
+        self.doc.GetActiveBaseDraw().HasCameraLink.return_value = False
+        self.doc.GetActiveBaseDraw().GetProjection.return_value = self.api.Pperspective
+        self.st.focuses = {
+            "Geometry": (self.doc, {"42"}),
+            "Lighting": (self.doc, {"65"}),
+            "Materials": (Mock(), {"73"}),
+        }
+        self.st.viewport("next")
+        self.assertEqual(self.st.follow, "Geometry")
+        self.st.viewport("next")
+        self.assertEqual(self.st.follow, "Lighting")
+        self.st.viewport("follow")
+        self.assertIsNone(self.st.follow)
+        self.st.viewport("follow")
+        self.assertEqual(self.st.follow, "Lighting")
+        self.st.viewport("next")
+        self.assertEqual(self.st.follow, "Geometry")
+
+    def test_camera_never_moves_the_scene_camera(self):
+        draw = self.doc.GetActiveBaseDraw()
+        draw.HasCameraLink.return_value = False
+        draw.GetProjection.return_value = self.api.Pperspective
+        target = self.doc.GetActiveObject()
+        target.GetName.return_value = "Test Camera"
+        target.GetDocument.return_value = self.doc
+        editor = draw.GetEditorCamera()
+        start = editor.GetMg.return_value
+
+        class Axis:
+            def __init__(self, v):
+                self.v = v
+
+            def __sub__(self, b):
+                return Axis(self.v - b.v)
+
+            def GetLength(self):
+                return abs(self.v)
+
+        start.v1 = start.v3 = start.off = Axis(0)
+        target.GetMg.return_value.off = Axis(10)
+        self.st.viewport("camera")
+        self.st.move(self.doc)
+        editor.SetMg.assert_called_once_with(target.GetMg.return_value)
+        self.st.viewport("restore")
+        editor.SetMg.assert_called_with(start)
+        target.SetMg.assert_not_called()
+        draw.HasCameraLink.return_value = True
+        self.st.viewport("camera")
+        self.assertIsNone(self.st.follow)
+
+    def test_activity_title(self):
+        from tests.test_plugin import plugin
+
+        badge = plugin["badge"]
+        self.assertEqual(badge([]), "Agent Studio")
+        self.assertEqual(
+            badge([{"state": s} for s in ["Running", "Queued", "Failed", "Complete"]]),
+            "Agent Studio  ● 1  +1  !1",
+        )
+
+    def test_hud_icons_and_commands(self):
+        from tests.test_plugin import c4d, plugin
+
+        class Bitmap:
+            def Init(self, *args):
+                self.ink = 0
+
+            def AddChannel(self, *args):
+                return object()
+
+            def SetAlphaPixel(self, channel, x, y, value):
+                if value:
+                    self.ink += 1
+
+            def SetPixel(self, *args):
+                pass
+
+        with patch.object(c4d.bitmaps, "BaseBitmap", Bitmap):
+            self.assertEqual(len({item[0] for item in plugin["VIEWS"]}), 4)
+            for name in plugin["ART"]:
+                self.assertGreater(plugin["draw_icon"](name).ink, 50)
+            plugin["BITMAPS"].clear()
+        st = Mock(follow="Lighting", camera_target=None)
+        self.assertTrue(plugin["checked"](st, "follow"))
+        st.camera_target = object()
+        self.assertTrue(plugin["checked"](st, "camera"))
+        self.assertFalse(plugin["checked"](st, "follow"))
