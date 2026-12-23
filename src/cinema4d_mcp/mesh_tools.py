@@ -245,8 +245,23 @@ def _sections(points, faces, axis, stations):
 
 
 def register(mcp, request):
+    cached = None
+
     async def read(object_id):
-        data = await request({"command": "mesh_read", "object_id": object_id})
+        nonlocal cached
+        previous = cached
+        cmd = {"command": "mesh_read", "object_id": object_id}
+        if previous and previous[0] == object_id:
+            cmd["if_unchanged"] = previous[1]["mesh_key"]
+        data = await request(cmd)
+        if data.get("unchanged") and previous and previous[0] == object_id:
+            data = previous[1]
+        elif (
+            data.get("mesh_key") and len(data["points"]) + len(data["faces"]) <= 100000
+        ):
+            cached = (object_id, data)
+        else:
+            cached = None
         return data["points"], data["faces"], data["revision"]
 
     @mcp.tool(

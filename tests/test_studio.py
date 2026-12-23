@@ -377,3 +377,98 @@ class StudioTests(unittest.TestCase):
         self.assertIn("partial", changes[0]["action"])
         self.assertNotIn("private", str(changes))
         self.assertFalse(j.get("edits"))
+
+    def test_live_monitor_collapses_reads_without_storing_payloads(self):
+        for _ in range(5):
+            self.st.record_call(
+                self.doc,
+                {
+                    "command": "get_scene_info",
+                    "client_name": "claude-code",
+                    "token": "SECRET",
+                },
+                0.002,
+                False,
+            )
+        self.st.record_call(
+            self.doc, {"command": "execute_python", "script": "SECRET"}, 0.005, True
+        )
+        report = self.st.live_report(self.doc)
+        self.assertIn("Claude", report)
+        self.assertIn("×5", report)
+        self.assertIn("Failed", report)
+        self.assertNotIn("SECRET", report)
+        self.assertNotIn("×5", self.st.live_report(Mock()))
+        self.assertEqual(self.st.seq, 0)
+
+    def test_task_list_is_scoped_to_document(self):
+        self.st.submit("Original")
+        other = Mock()
+        self.api.documents.GetActiveDocument.return_value = other
+        other.GetDocumentName.return_value = "Other.c4d"
+        self.st.submit("Other", reserve=False)
+        self.assertEqual(
+            [j["prompt"] for j in self.st.visible_jobs(self.doc)], ["Original"]
+        )
+        self.assertEqual(len(self.st.visible_jobs(other, True)), 2)
+
+    def test_external_tasks_remain_scoped_and_expire(self):
+        report = {
+            "command": "studio_focus",
+            "client_name": "claude-code",
+            "session_id": "client1",
+            "activity": "Refining the wheel arches",
+        }
+        with patch.object(studio.time, "monotonic", return_value=1):
+            self.st.record_call(self.doc, report, 0.002, False)
+            self.st.record_call(
+                self.doc,
+                dict(
+                    report,
+                    session_id="client2",
+                    client_name="codex",
+                    activity="Checking panel gaps",
+                ),
+                0.001,
+                False,
+            )
+            self.st.record_call(
+                self.doc,
+                {
+                    "command": "get_scene_info",
+                    "session_id": "client1",
+                    "client_name": "claude-code",
+                },
+                0.001,
+                False,
+            )
+            work = self.st.working(self.doc)
+            self.assertEqual(len(work), 2)
+            self.assertIn(("Claude", "Refining the wheel arches"), work)
+            self.assertIn(("Codex", "Checking panel gaps"), work)
+            self.assertEqual(self.st.working(Mock()), [])
+            self.st.record_call(self.doc, dict(report, state="done"), 0.001, False)
+            self.assertEqual(
+                self.st.working(self.doc), [("Codex", "Checking panel gaps")]
+            )
+        with patch.object(studio.time, "monotonic", return_value=200):
+            self.assertEqual(self.st.working(self.doc), [])
+
+    def test_task_labels_do_not_expose_code_or_paths(self):
+        self.st.record_call(
+            self.doc,
+            {
+                "command": "execute_python",
+                "client_name": "claude-code",
+                "script": "SECRET",
+                "path": "secret-path",
+            },
+            0.007,
+            False,
+        )
+        self.assertEqual(
+            self.st.working(self.doc), [("Claude", "Running a scene script")]
+        )
+        self.st.submit("Adjust mirror", role="Geometry")
+        self.st.selected.update(run="R", state="Running")
+        self.assertIn(("Codex · Geometry", "Adjust mirror"), self.st.working(self.doc))

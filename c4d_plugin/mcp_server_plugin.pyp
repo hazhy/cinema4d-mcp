@@ -1,6 +1,6 @@
 """
 Cinema 4D MCP Server Plugin
-Studio bridge 0.4.0 with Cinema 4D 2024.2 compatibility
+Studio bridge 0.5.0 with Cinema 4D 2024.2 compatibility
 """
 
 import c4d
@@ -103,10 +103,25 @@ class C4DSocketServer(threading.Thread):
                 if not self.running or time.monotonic() >= deadline:
                     job.set_result({"error": "Expired before execution"})
                     continue
+                started = time.perf_counter()
                 try:
-                    job.set_result(self.dispatch(command))
+                    result = self.dispatch(command)
                 except Exception as exc:
-                    job.set_result({"error": str(exc) or type(exc).__name__})
+                    result = {"error": str(exc) or type(exc).__name__}
+                job.set_result(result)
+                runtime = getattr(self, "studio", None)
+                if runtime and command.get("command") != "studio_changes":
+                    try:
+                        runtime.record_call(
+                            self.document,
+                            command,
+                            time.perf_counter() - started,
+                            bool(
+                                result.get("error") or result.get("status") == "error"
+                            ),
+                        )
+                    except Exception:
+                        record_error()
         finally:
             self.busy = False
             if not self.jobs.empty():
@@ -238,6 +253,7 @@ class C4DSocketServer(threading.Thread):
             self.revision = uuid.uuid4().hex
             self._guid_to_name_registry.clear()
             self._name_to_guid_registry.clear()
+            self._briefs={}
         runtime = getattr(self, "studio", None)
         task = None
         op = command["command"]
@@ -248,6 +264,8 @@ class C4DSocketServer(threading.Thread):
                 return dict(info, revision=self.revision)
         write = op not in (
             "get_scene_info",
+            "scene_brief",
+            "material_audit",
             "list_objects",
             "inspect_redshift_materials",
             "mesh_read",
@@ -291,6 +309,10 @@ class C4DSocketServer(threading.Thread):
             result = self.extension("diagnostic_views").handle(c4d, self, doc, command)
         elif op in ("scene_compare", "scene_checkpoint", "recover_step"):
             result = self.extension("scene_steps").handle(c4d, self, doc, command)
+        elif op == "material_audit":
+            result = self.material_audit(doc, command)
+        elif op == "scene_brief":
+            result = self.brief(doc, command)
         elif op == "list_objects" and command.get("page"):
             result = self.object_page(doc, command)
         else:
@@ -332,6 +354,139 @@ class C4DSocketServer(threading.Thread):
                 inverse,
             )
         return dict(result, revision=self.revision)
+
+    def material_audit(self, doc, command):
+        # Use native material identity. Separate materials may share a name.
+        query = command.get("query", "").strip().casefold()
+        limit = command.get("limit", 12)
+        rows = {}
+        count = 0
+        for index, m in enumerate(doc.GetMaterials()):
+            if query not in m.GetName().casefold():
+                continue
+            count += 1
+            if len(rows) >= limit:
+                continue
+            item = {
+                "index": index,
+                "name": m.GetName()[:120],
+                "type": m.GetTypeName(),
+                "objects": 0,
+                "examples": [],
+            }
+            if m.GetType() == c4d.Mmaterial:
+                if m[c4d.MATERIAL_USE_COLOR]:
+                    color = m[c4d.MATERIAL_COLOR_COLOR]
+                    item["color"] = [round(x, 4) for x in (color.x, color.y, color.z)]
+                item["channels"] = [
+                    name
+                    for name in (
+                        "reflection",
+                        "bump",
+                        "alpha",
+                        "transparency",
+                        "luminance",
+                        "normal",
+                        "displacement",
+                    )
+                    if m[getattr(c4d, "MATERIAL_USE_" + name.upper())]
+                ]
+            rows[m] = item
+        missing = 0
+        for obj in self._iter_scene_objects(doc.GetFirstObject()):
+            seen = set()
+            for tag in obj.GetTags():
+                if tag.GetType() != c4d.Ttexture:
+                    continue
+                mat = tag.GetMaterial()
+                if mat is None:
+                    missing += 1
+                elif mat in rows and mat not in seen:
+                    seen.add(mat)
+                    rows[mat]["objects"] += 1
+                    if len(rows[mat]["examples"]) < 3:
+                        rows[mat]["examples"].append(obj.GetName()[:80])
+        return {
+            "matches": count,
+            "missing_links": missing,
+            "materials": list(rows.values()),
+        }
+
+    def brief(self, doc, command):
+        # Cache scalar summaries only. Never retain object wrappers for lookup across edits.
+        limit = command.get("limit", 8)
+        query = command.get("query", "").strip().casefold()
+        selected = tuple(str(o.GetGUID()) for o in doc.GetActiveObjects(0))
+        selection = set(selected)
+        selected_only = command.get("selected_only", False)
+        signature = (
+            self.revision,
+            doc.GetDocumentName(),
+            query,
+            selected,
+            selected_only,
+            limit,
+        )
+        cached = self.__dict__.setdefault("_briefs", {})
+        if signature in cached:
+            data = cached[signature]
+        else:
+            rows = []
+            cameras = []
+            matches = count = polygons = 0
+            for obj in self._iter_scene_objects(doc.GetFirstObject()):
+                count += 1
+                typ = obj.GetType()
+                polygon = typ == c4d.Opolygon
+                if polygon:
+                    polygons += obj.GetPolygonCount()
+                if typ == c4d.Ocamera and len(cameras) < 8:
+                    cameras.append(obj.GetName()[:80])
+                if query and query not in obj.GetName().casefold():
+                    continue
+                if selected_only and str(obj.GetGUID()) not in selection:
+                    continue
+                matches += 1
+                if len(rows) >= limit:
+                    continue
+                row = {
+                    "id": str(obj.GetGUID()),
+                    "name": obj.GetName()[:128],
+                    "type": obj.GetTypeName(),
+                }
+                if polygon:
+                    row.update(points=obj.GetPointCount(), faces=obj.GetPolygonCount())
+                materials = []
+                for tag in obj.GetTags():
+                    if tag.GetType() == c4d.Ttexture:
+                        mat = tag.GetMaterial()
+                        materials.append(mat.GetName()[:80] if mat else None)
+                        if len(materials) == 6:
+                            break
+                if materials:
+                    row["materials"] = materials
+                rows.append(row)
+            mats = doc.GetMaterials()
+            data = {
+                "key": uuid.uuid4().hex[:16],
+                "scene": doc.GetDocumentName(),
+                "frame": doc.GetTime().GetFrame(doc.GetFps()),
+                "object_count": count,
+                "editable_faces": polygons,
+                "material_count": len(mats),
+                "materials": [m.GetName()[:80] for m in mats[:10]],
+                "cameras": cameras,
+                "selected_count": len(selected),
+                "selected_ids": selected[:8],
+                "matches": matches,
+                "objects": rows,
+            }
+            if len(cached) >= 6:
+                cached.pop(next(iter(cached)))
+            cached[signature] = data
+        if command.get("if_unchanged") == data["key"]:
+            return {"unchanged": True}
+        return data
 
     def object_page(self, doc, command):
         query = command.get("query", "").casefold()
@@ -7185,7 +7340,13 @@ class AgentPanel(gui.GeDialog):
         config[c4d.BITMAPBUTTON_TOOLTIP] = tip
         config[c4d.BITMAPBUTTON_FORCE_SIZE] = 20
         item = self.AddCustomGui(
-            uid, c4d.CUSTOMGUI_BITMAPBUTTON, "", c4d.BFH_CENTER, 24, 24, config
+            uid,
+            c4d.CUSTOMGUI_BITMAPBUTTON,
+            "",
+            c4d.BFH_CENTER | c4d.BFV_CENTER,
+            24,
+            24,
+            config,
         )
         if item is not None:
             bitmap = icon(name)
@@ -7199,9 +7360,18 @@ class AgentPanel(gui.GeDialog):
         self.lookup = {}
         self.icons = {}
         fill = c4d.BFH_SCALEFIT
-        self.GroupBegin(0, fill | c4d.BFV_SCALEFIT, 1, 0)
-        self.GroupBorderSpace(6, 5, 6, 5)
-        self.GroupSpace(3, 3)
+        self.GroupBegin(290, fill | c4d.BFV_SCALEFIT, 1, 0)
+        self.GroupBorderSpace(8, 6, 8, 6)
+        self.GroupSpace(4, 3)
+        self.history = False
+        self.live_key = self.scene_key = self.header_key = None
+        self.search = ""
+        self.next_scan = 0
+        self.redraw_controls = True
+        self.GroupBegin(0, fill, 2, 1)
+        self.AddStaticText(260, c4d.BFH_LEFT, name="●  Online")
+        self.AddStaticText(261, fill, name="Current scene")
+        self.GroupEnd()
         self.GroupBegin(0, fill, 6, 1)
         self.AddComboBox(209, fill, initw=92)
         for i, (_, name, _, tip) in enumerate(VIEWS):
@@ -7209,7 +7379,16 @@ class AgentPanel(gui.GeDialog):
         self.tool(254, "options", "Queue, scene and connection settings")
         self.GroupEnd()
         self.AddStaticText(202, fill, name="Ready")
-        self.AddSeparatorH(0)
+        self.work_key = None
+        stretch = fill | c4d.BFV_SCALEFIT
+        self.TabGroupBegin(270, stretch, c4d.TAB_TABS)
+        self.GroupBegin(271, stretch, 1, 0, title="Tasks")
+        self.GroupBorderSpace(4, 4, 4, 4)
+        self.GroupSpace(4, 4)
+        self.GroupBegin(0, fill, 2, 1)
+        self.AddStaticText(262, fill, name="Current queue")
+        self.AddCheckbox(263, c4d.BFH_LEFT, 0, 0, name="All scenes")
+        self.GroupEnd()
         self.GroupBegin(0, fill, 4, 1)
         self.AddComboBox(204, fill, initw=120)
         self.tool(221, "pause", "Pause task")
@@ -7229,9 +7408,15 @@ class AgentPanel(gui.GeDialog):
         self.GroupEnd()
         self.approval = None
         self.HideElement(256, True)
+        self.AddSeparatorH(0)
+        self.AddStaticText(264, fill, name="One new task per line")
         self.AddMultiLineEditText(
-            231, fill, initw=200, inith=38, style=c4d.DR_MULTILINE_WORDWRAP
+            231, fill, initw=200, inith=44, style=c4d.DR_MULTILINE_WORDWRAP
         )
+        self.GroupBegin(0, fill, 2, 1)
+        self.AddCheckbox(265, fill, 0, 0, name="Reserve selection")
+        self.AddCheckbox(266, fill, 0, 0, name="Wait for previous")
+        self.GroupEnd()
         self.AddComboBox(255, fill)
         for i, label in enumerate(boot().access_levels.values(), 1):
             self.AddChild(255, i, "New chat · " + label)
@@ -7247,6 +7432,46 @@ class AgentPanel(gui.GeDialog):
         self.AddButton(236, fill, name="New chat")
         self.GroupEnd()
         self.GroupEnd()
+        self.GroupBegin(272, stretch, 1, 0, title="Live")
+        self.GroupBorderSpace(4, 4, 4, 4)
+        self.GroupSpace(4, 4)
+        self.AddStaticText(
+            280, fill, name="Recent calls   ·   Cinema 4D processing time"
+        )
+        self.AddMultiLineEditText(
+            281,
+            stretch,
+            initw=200,
+            inith=80,
+            style=c4d.DR_MULTILINE_READONLY | c4d.DR_MULTILINE_WORDWRAP,
+        )
+        self.AddStaticText(282, fill, name="Repeated calls show total time.")
+        self.GroupEnd()
+        self.GroupBegin(273, stretch, 1, 0, title="Inspect")
+        self.GroupBorderSpace(4, 4, 4, 4)
+        self.GroupSpace(4, 4)
+        self.GroupBegin(0, fill, 3, 1)
+        self.AddComboBox(287, c4d.BFH_LEFT, initw=82)
+        self.AddChild(287, 1, "Objects")
+        self.AddChild(287, 2, "Materials")
+        self.AddEditText(283, fill, initw=105)
+        self.AddButton(284, c4d.BFH_LEFT, name="Find")
+        self.GroupEnd()
+        self.AddCheckbox(285, fill, 0, 0, name="Selection only")
+        self.AddMultiLineEditText(
+            286,
+            stretch,
+            initw=200,
+            inith=90,
+            style=c4d.DR_MULTILINE_READONLY | c4d.DR_MULTILINE_WORDWRAP,
+        )
+        self.GroupBegin(0, fill, 2, 1)
+        self.AddButton(242, fill, name="Protect selection")
+        self.AddButton(240, fill, name="Save checkpoint")
+        self.GroupEnd()
+        self.GroupEnd()
+        self.GroupEnd()
+        self.GroupEnd()
         return True
 
     def InitValues(self):
@@ -7254,10 +7479,15 @@ class AgentPanel(gui.GeDialog):
             st = boot()
             self.reserve = True
             self.chain = False
+            self.SetBool(265, True)
+            self.SetBool(266, False)
+            self.SetInt32(270, 271)
+            self.SetInt32(287, 1)
             self.SetInt32(255, 1)
             self.SetInt32(232, 1)
             self.SetInt32(233, 1 if st.limit == 3 else 2)
             self.refresh()
+            self.redraw_controls = True
             return True
         except Exception:
             record_error()
@@ -7291,18 +7521,158 @@ class AgentPanel(gui.GeDialog):
             - 1000000
         )
 
+    def update_pages(self, st, doc, jobs):
+        running = st.server.running
+        heading = (
+            running,
+            doc.GetDocumentName(),
+            len(jobs),
+            self.history,
+            self.chain,
+            st.limit,
+        )
+        if self.header_key != heading:
+            self.header_key = heading
+            self.SetString(260, "●  Online" if running else "○  Offline")
+            self.SetDefaultColor(
+                260,
+                c4d.COLOR_TEXT,
+                c4d.Vector(0.33, 0.84, 0.67) if running else c4d.Vector(1, 0.65, 0.32),
+            )
+            self.SetString(261, heading[1][:36])
+            self.SetString(262, f"{len(jobs)} tasks" if len(jobs) != 1 else "1 task")
+            self.SetString(
+                264,
+                "Run in order · one task per line"
+                if self.chain
+                else "New chat starts one worker per line",
+            )
+        if not st.server.same_doc(getattr(self, "page_doc", None), doc):
+            self.page_doc = doc
+            self.live_key = self.scene_key = None
+        if self.GetInt32(270) == 272:
+            work = st.working(doc)
+            key = (doc.GetDocumentName(), getattr(st, "call_seq", 0), tuple(work))
+            if self.live_key != key:
+                lines = [f"{name}   ·   {task}" for name, task in work]
+                current = (
+                    ("WORKING ON\n" + "\n".join(lines) + "\n\n")
+                    if work
+                    else "No active tasks\n\n"
+                )
+                self.SetString(281, current + "RECENT CALLS\n" + st.live_report(doc))
+                self.live_key = key
+        if self.GetInt32(270) == 273:
+            if self.scene_key and time.monotonic() < self.next_scan:
+                return
+            mode = self.GetInt32(287)
+            only = self.GetBool(285)
+            key = (
+                mode,
+                doc.GetDocumentName(),
+                st.server.scene_stamp(doc),
+                doc.GetDirty(c4d.DIRTYFLAGS_SELECTION_OBJECTS),
+                self.search,
+                only,
+                len(st.protection(doc)),
+            )
+            if key == self.scene_key:
+                return
+            self.next_scan = time.monotonic() + 0.5
+            self.Enable(285, mode != 2)
+            if mode == 2:
+                info = st.server.dispatch(
+                    {"command": "material_audit", "query": self.search, "limit": 24}
+                )
+                rows = [
+                    f"{len(info['materials'])} of {info['matches']} materials    ·    {info['missing_links']} missing links",
+                    "Direct texture tags only",
+                    "",
+                ]
+                for mat in info["materials"]:
+                    rows.append(f"{mat['name']}    ·    {mat['objects']} objects")
+                    if mat.get("channels"):
+                        rows.append("    " + "  ·  ".join(mat["channels"]))
+                    if mat["examples"]:
+                        rows.append("    " + ", ".join(mat["examples"]))
+                    rows.append("")
+                if not info["matches"]:
+                    rows.append("No materials matched this name.")
+                self.SetString(286, "\n".join(rows))
+                self.Enable(242, bool(doc.GetActiveObjects(0)))
+                self.scene_key = key
+                return
+            info = st.server.dispatch(
+                {
+                    "command": "scene_brief",
+                    "query": self.search,
+                    "selected_only": only,
+                    "limit": 16,
+                }
+            )
+            rows = [
+                f"{info['object_count']:,} objects    ·    {info['editable_faces']:,} editable faces",
+                f"{info['material_count']} materials    ·    Frame {info['frame']}",
+                f"{info['selected_count']} selected    ·    {key[-1]} protected",
+                "",
+            ]
+            if not (self.search or only) and info["cameras"]:
+                rows += ["CAMERAS", "  ·  ".join(info["cameras"]), ""]
+            rows.append(f"OBJECTS    {len(info['objects'])} of {info['matches']}")
+            for obj in info["objects"]:
+                rows.append(obj["name"])
+                detail = f"{obj['faces']:,} faces" if "faces" in obj else obj["type"]
+                rows.append(
+                    "    "
+                    + "  ·  ".join(
+                        [detail]
+                        + [m or "Missing material" for m in obj.get("materials", [])]
+                    )
+                )
+            if not info["matches"]:
+                rows.append("No matches. Clear the search or change selection.")
+            self.SetString(286, "\n".join(rows))
+            self.Enable(242, bool(info["selected_count"]))
+            self.scene_key = key
+
     def refresh(self):
         st = studio
         doc = c4d.documents.GetActiveDocument()
+        jobs = st.visible_jobs(doc, self.history is True)
+        if st.selected not in jobs:
+            st.selected = jobs[-1] if jobs else None
         j = st.selected
+        # Custom controls can be recreated by Maxon when a dock is restored.
+        if self.redraw_controls is True:
+            self.redraw_controls = False
+            self.cache = self.detail = None
+            for uid, name in [(250 + i, v[1]) for i, v in enumerate(VIEWS)] + [
+                (254, "options"),
+                (221, "pause"),
+                (222, "resume"),
+                (223, "cancel"),
+                (237, "reply"),
+            ]:
+                button = self.FindCustomGui(uid, c4d.CUSTOMGUI_BITMAPBUTTON)
+                bitmap = icon(name)
+                if button is not None and bitmap is not None:
+                    button.SetImage(bitmap, True)
+                    self.icons[uid] = button
+        self.update_pages(st, doc, jobs)
         pending = st.pending(j)
         approval = (j["run"], st.approvals[j["run"]][0][0]) if pending else None
         if approval != self.approval:
+            if pending:
+                self.SetInt32(270, 271)
             self.approval = approval
             self.HideElement(256, not pending)
             self.LayoutChanged(256)
-        title = badge(st.jobs)
-        waiting = sum(bool(st.pending(k)) for k in st.jobs)
+        work = st.working(doc)
+        title = badge(jobs)
+        external = len(work) - sum(j["state"] == "Running" for j in jobs)
+        if external > 0:
+            title += f"  · {external} external"
+        waiting = sum(bool(st.pending(k)) for k in jobs)
         if waiting:
             title += f"  ?{waiting}"
         if title != self.title:
@@ -7311,21 +7681,39 @@ class AgentPanel(gui.GeDialog):
         active = st.active_roles(doc)
         role = st.view_role(doc)
         status = (
-            "Offline" if not st.server.running else st.notice.replace("\n", " ")[:46]
+            "Start MCP in settings"
+            if not st.server.running
+            else st.notice.replace("\n", " ")[:44]
         )
         # Some saved layouts keep the command name as their tab caption.
         counts = title.removeprefix("Agent Studio").strip()
         if counts:
             status = counts + "    " + status
+        if work and st.server.running:
+            owner, action = work[0]
+            extra = f"   +{len(work) - 1} in Live" if len(work) > 1 else ""
+            status = f"●  {owner}  ·  {action[:36] + '…' if len(action) > 36 else action}{extra}"
+        if waiting:
+            status = f"Approval needed  ·  {waiting} in Tasks"
         if status != self.status:
+            self.SetDefaultColor(
+                202,
+                c4d.COLOR_TEXT,
+                c4d.Vector(1, 0.73, 0.34)
+                if waiting
+                else c4d.Vector(0.42, 0.78, 1)
+                if work
+                else c4d.Vector(0.7),
+            )
             self.SetString(202, status)
             self.status = status
         key = (
             role,
             tuple(active),
+            tuple(name for name, _ in work),
             st.follow,
             st.camera_target is not None,
-            tuple((k["id"], k["state"], bool(st.pending(k))) for k in st.jobs),
+            tuple((k["id"], k["state"], bool(st.pending(k))) for k in jobs),
             j["id"] if j else None,
         )
         if key != self.cache:
@@ -7343,7 +7731,12 @@ class AgentPanel(gui.GeDialog):
                 ),
                 1,
             ):
-                self.AddChild(209, i, ("● " if name in active else "") + name)
+                self.AddChild(
+                    209,
+                    i,
+                    ("● " if name in active or any(name == n for n, _ in work) else "")
+                    + name,
+                )
                 if role == name:
                     self.SetInt32(209, i)
             for i, (_, name, _, _) in enumerate(VIEWS):
@@ -7352,13 +7745,15 @@ class AgentPanel(gui.GeDialog):
                     if bitmap is not None:
                         self.icons[250 + i].SetImage(bitmap)
             self.FreeChildren(204)
-            self.lookup = {i: k for i, k in enumerate(reversed(st.jobs), 1)}
+            self.lookup = {i: k for i, k in enumerate(reversed(jobs), 1)}
             if not self.lookup:
-                self.AddChild(204, 1, "No tasks")
+                self.AddChild(204, 1, "No tasks in this scene")
                 self.SetInt32(204, 1)
             for i, k in self.lookup.items():
                 self.AddChild(
-                    204, i, f"{'Approval' if st.pending(k) else k['state']} · {k['role']} · {k['prompt'][:26]}"
+                    204,
+                    i,
+                    f"{'Approval' if st.pending(k) else k['state']} · {k['role']} · {k['prompt'][:26]}",
                 )
                 if k is j:
                     self.SetInt32(204, i)
@@ -7369,24 +7764,31 @@ class AgentPanel(gui.GeDialog):
                     bool(
                         j
                         and (
-                            i == 237
-                            or (i == 221 and j["state"] in ("Running", "Queued"))
-                            or (i == 222 and j["state"] not in ("Running", "Queued"))
-                            or (
-                                i == 223
-                                and j["state"] in ("Running", "Paused", "Queued")
+                            st.server.same_doc(st.docs.get(j["id"]), doc)
+                            and (
+                                i == 237
+                                or (i == 221 and j["state"] in ("Running", "Queued"))
+                                or (
+                                    i == 222 and j["state"] not in ("Running", "Queued")
+                                )
+                                or (
+                                    i == 223
+                                    and j["state"] in ("Running", "Paused", "Queued")
+                                )
                             )
                         )
                     ),
                 )
         body = (
-            "Enter one task per line below.\nNew chat starts a worker. Reply continues the selected worker.\n\nPick an agent above to follow its edits."
+            "Describe a change below. Select objects first to reserve them.\nUse Reply to continue an existing task."
             if not j
             else (
                 f"{j['role']}  ·  {j['state']}  ·  {st.access_levels[j.get('access', 'ask')]}  ·  {j.get('edits', 0)} edits\n{j['prompt']}\n\n"
-                + "\n".join(reversed(j["log"][-12:]))
+                + "\n\n".join(reversed(j["log"][-8:]))
             )
         )
+        if work and not j:
+            body = "\n\n".join(f"{owner}  ·  {task}" for owner, task in work)
         if pending:
             body = f"{j['role']} requests permission\n{pending}\n\n" + body
         if self.detail != body:
@@ -7397,26 +7799,48 @@ class AgentPanel(gui.GeDialog):
         try:
             st = boot()
             doc = c4d.documents.GetActiveDocument()
-            roles = ("Geometry", "Materials", "Lighting", "Animation", "Codex", "Claude", "MCP")
+            roles = (
+                "Geometry",
+                "Materials",
+                "Lighting",
+                "Animation",
+                "Codex",
+                "Claude",
+                "MCP",
+            )
             text = self.GetString(231).strip()
             if uid == 254:
                 uid = self.options(st)
                 if uid <= 0:
                     return True
-            if uid in (257, 258):
+            if uid == 263:
+                self.history = self.GetBool(263)
+            elif uid in (265, 266):
+                self.reserve = self.GetBool(265)
+                self.chain = self.GetBool(266)
+            elif uid in (284, 285, 287):
+                self.search = self.GetString(283).strip()[:160]
+                self.scene_key = None
+            elif uid == 270:
+                self.scene_key = None
+            elif uid in (257, 258):
                 j = st.selected
-                if st.pending(j) and self.approval == (j["run"], st.approvals[j["run"]][0][0]):
+                if st.pending(j) and self.approval == (
+                    j["run"],
+                    st.approvals[j["run"]][0][0],
+                ):
                     st.answer(j, uid == 257)
             elif uid == 234:
                 self.reserve = not self.reserve
+                self.SetBool(265, self.reserve)
             elif uid == 235:
                 self.chain = not self.chain
+                self.SetBool(266, self.chain)
             elif uid == 204:
                 st.selected = self.lookup.get(self.GetInt32(204))
                 st.last_role = None
-                if (
-                    st.selected
-                    and st.server.same_doc(st.docs.get(st.selected["id"]), doc)
+                if st.selected and st.server.same_doc(
+                    st.docs.get(st.selected["id"]), doc
                 ):
                     st.track_task(st.selected)
             elif uid == 209:
@@ -7458,14 +7882,22 @@ class AgentPanel(gui.GeDialog):
             elif uid == 255:
                 level = self.GetInt32(255)
                 if level in (2, 3):
-                    warning = ("Full access enables shell, network and unrestricted file access without approval."
-                               if level == 3 else "C4D tools including Python and rendering can run without approval. Python runs inside Cinema 4D with its file access.")
-                    if not gui.QuestionDialog(warning + "\nApplies to new chats until changed, including their replies and retries. Continue?"):
+                    warning = (
+                        "Full access enables shell, network and unrestricted file access without approval."
+                        if level == 3
+                        else "C4D tools including Python and rendering can run without approval. Python runs inside Cinema 4D with its file access."
+                    )
+                    if not gui.QuestionDialog(
+                        warning
+                        + "\nApplies to new chats until changed, including their replies and retries. Continue?"
+                    ):
                         self.SetInt32(255, 1)
             elif uid == 259:
                 access = {2: "scene", 3: "full"}.get(self.GetInt32(255), "ask")
                 target = st.selected
-                if target and gui.QuestionDialog(f"Set {target['role']} to {st.access_levels[access]} on its next run?"):
+                if target and gui.QuestionDialog(
+                    f"Set {target['role']} to {st.access_levels[access]} on its next run?"
+                ):
                     if target is st.selected:
                         st.action("access", access)
             elif uid == 236:
@@ -7541,7 +7973,7 @@ class StudioCommand(c4d.plugins.CommandData):
         if panel is None:
             panel = AgentPanel()
         return panel.Open(
-            dlgtype=c4d.DLG_TYPE_ASYNC, pluginid=PLUGIN_ID, defaultw=310, defaulth=365
+            dlgtype=c4d.DLG_TYPE_ASYNC, pluginid=PLUGIN_ID, defaultw=370, defaulth=530
         )
 
     def RestoreLayout(self, secret):

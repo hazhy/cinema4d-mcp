@@ -98,6 +98,16 @@ The benchmark runs a real stdio client, SDK server, local socket and plugin queu
 The MIT license and original attribution are preserved in [LICENSE](LICENSE).
 
 
+## 0.5 live tasks and compact reads
+
+Agent Studio shows active work across tabs. **Tasks** shows this document’s jobs by default. **Live** lists concurrent tasks and recent tool timings, grouped by repeated operation. **Inspect** searches objects and materials without a model call.
+
+Studio workers show their submitted prompts. For external clients, start with `scene_brief(query="door", task="Check door clearances")` or send `studio_focus(activity="Check door clearances")`. You can also set `task` on a script call. Finish with `studio_focus(activity="Clearances checked", state="done")` or use `blocked`. A client’s label expires after 90 seconds without activity. Without a label, the panel shows the recent operation for 10 seconds. Change polling does not prolong either. Use short public labels. The panel cannot see external chats.
+
+- Pass the previous brief’s `key` as `if_unchanged` on the same query to skip repeated results. Use `material_audit` for direct texture tag usage. Inheritance and shader graphs need separate checks.
+- Mesh analysis revalidates the last mesh before reusing geometry. Each bridge keeps its own cache.
+- Script output defaults to 2,048 characters. Set `max_chars` to zero to silence it or up to 65,536 for diagnostics. Multi-step output defaults to 4,096 characters overall. Request IDs stay inside the transport. Treat absent optional change flags as false.
+
 ## 0.4 modeling workflow
 
 Use a fresh stdio session after upgrading both halves. A client name from MCP initialization or an optional C4D_CLIENT_NAME environment override identifies external edits in the log. It is a display label only. Studio tasks still use their roles.

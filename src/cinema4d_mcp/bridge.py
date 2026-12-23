@@ -84,8 +84,18 @@ async def request(command):
             "scene_health",
             "diagnostic_view",
             "mesh_read",
+            "material_audit",
             "scene_compare",
             "scene_checkpoint",
         ):
             _revision = reply["revision"]
+        # Keep correlation IDs on the transport. They are not scene identifiers.
+        reply.pop("request_id", None)
+        if command["command"] == "studio_changes":
+            for key in ("tasks", "has_more", "history_truncated"):
+                if not reply.get(key) and (
+                    key != "tasks" or not command.get("include_tasks")
+                ):
+                    reply.pop(key, None)
+            reply.pop("revision", None)
         return reply

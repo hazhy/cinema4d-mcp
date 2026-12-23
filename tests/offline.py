@@ -17,6 +17,9 @@ class Object:
     def __init__(self, index, sibling):
         self.index, self.sibling, self.position = index, sibling, None
 
+    def GetTags(self):
+        return []
+
     def GetUp(self):
         return None
 
@@ -53,6 +56,9 @@ class Document:
         self.first = None
         for i in reversed(range(count)):
             self.first = Object(i, self.first)
+
+    def GetActiveObjects(self, flags):
+        return []
 
     def GetFirstObject(self):
         return self.first

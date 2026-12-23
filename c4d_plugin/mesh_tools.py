@@ -3,7 +3,7 @@
 LIMIT = 150_000
 
 
-def _read(c4d, server, doc, object_id):
+def _read(c4d, server, doc, object_id, known=None):
     mesh = server.find_object_by_name(doc, object_id, use_guid=True)
     if mesh is None or not mesh.CheckType(c4d.Opolygon):
         raise ValueError("Choose the ID of an editable polygon object")
@@ -11,7 +11,16 @@ def _read(c4d, server, doc, object_id):
         raise ValueError(
             f"Expected a nonempty mesh with at most {LIMIT} vertices and faces"
         )
+    # The server revision covers ancestor changes. Also compare local point/data state and world transform.
     matrix = mesh.GetMg()
+    key = None
+    if hasattr(mesh, "GetDirty") and hasattr(matrix, "off"):
+        matrix_key = tuple(
+            (v.x, v.y, v.z) for v in (matrix.off, matrix.v1, matrix.v2, matrix.v3)
+        )
+        key = f"{server.revision}:{object_id}:{mesh.GetDirty(c4d.DIRTYFLAGS_ALL)}:{matrix_key}"
+        if key == known:
+            return {"unchanged": True}
     points = []
     for point in mesh.GetAllPoints():
         world = matrix.Mul(point)
@@ -20,7 +29,7 @@ def _read(c4d, server, doc, object_id):
         (p.a, p.b, p.c) if p.c == p.d else (p.a, p.b, p.c, p.d)
         for p in mesh.GetAllPolygons()
     ]
-    return {"points": points, "faces": faces}
+    return {"points": points, "faces": faces, "mesh_key": key}
 
 
 def _insert(c4d, doc, points, faces, name):
@@ -66,7 +75,9 @@ def _insert(c4d, doc, points, faces, name):
 
 def handle(c4d, server, doc, command):
     if command["command"] == "mesh_read":
-        return _read(c4d, server, doc, command["object_id"])
+        return _read(
+            c4d, server, doc, command["object_id"], command.get("if_unchanged")
+        )
     if command["command"] == "mesh_import":
         return _insert(
             c4d, doc, command["points"], command["faces"], command["mesh_name"]

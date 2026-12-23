@@ -179,3 +179,28 @@ class QueueTests(unittest.TestCase):
             revision=page["revision"],
         )
         self.assertIn("Restart", err["error"])
+
+    def test_material_audit_counts_distinct_objects_not_tags_or_names(self):
+        from tests.offline import Document
+
+        doc = Document(2)
+        c4d.documents.GetActiveDocument.return_value = doc
+        m1, m2 = Mock(), Mock()
+        for mat in (m1, m2):
+            mat.GetName.return_value = "Paint"
+            mat.GetTypeName.return_value = "Custom"
+            mat.GetType.return_value = 2
+        doc.GetMaterials = lambda: [m1, m2]
+        tag = Mock()
+        tag.GetType.return_value = c4d.Ttexture
+        tag.GetMaterial.return_value = m1
+        missing = Mock()
+        missing.GetType.return_value = c4d.Ttexture
+        missing.GetMaterial.return_value = None
+        doc.first.GetTags = lambda: [tag, tag, missing]
+        version = self.call(command="get_scene_info")["revision"]
+        report = self.call(command="material_audit", query="PAINT")
+        self.assertEqual(report["revision"], version)
+        self.assertEqual(report["missing_links"], 1)
+        self.assertEqual([m["objects"] for m in report["materials"]], [1, 0])
+        self.assertEqual(report["materials"][0]["examples"], ["Item 0"])

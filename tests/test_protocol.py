@@ -110,3 +110,37 @@ class Protocol(unittest.IsolatedAsyncioTestCase):
                     )
                 ).structured_content
                 self.assertEqual(read["revision"], r["revision"])
+
+    async def test_brief_revalidation_and_script_budget(self):
+        from tests.offline import fixture
+
+        async with fixture(80) as (client, _doc):
+            first = (
+                await client.call_tool("scene_brief", {"query": "Item 1", "limit": 2})
+            ).structured_content
+            self.assertEqual(first["matches"], 11)
+            self.assertEqual(len(first["objects"]), 2)
+            self.assertNotIn("request_id", first)
+            again = (
+                await client.call_tool(
+                    "scene_brief",
+                    {"query": "Item 1", "limit": 2, "if_unchanged": first["key"]},
+                )
+            ).structured_content
+            self.assertEqual(again, {"unchanged": True, "revision": first["revision"]})
+            changed = (
+                await client.call_tool(
+                    "scene_brief", {"query": "Item 2", "if_unchanged": first["key"]}
+                )
+            ).structured_content
+            self.assertEqual(changed["objects"][0]["name"], "Item 2")
+            out = (
+                await client.call_tool(
+                    "execute_python_script",
+                    {"script": "print('A'*10000+'tail')", "max_chars": 100},
+                )
+            ).structured_content
+            self.assertTrue(out["truncated"])
+            self.assertLessEqual(len(out["output"]), 100)
+            self.assertTrue(out["output"].endswith("tail\n"))
+            self.assertNotIn("request_id", out)

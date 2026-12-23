@@ -1,7 +1,7 @@
 """Cinema 4D tools for MCP over stdio."""
 
 import math
-from typing import Annotated, Any, Dict, List, Optional
+from typing import Annotated, Any, Dict, List, Literal, Optional
 
 from mcp import types
 from mcp.server import MCPServer
@@ -22,7 +22,7 @@ from .utils import check_c4d_connection
 mcp = MCPServer(
     name="Cinema4D",
     middleware=[identify_client],
-    instructions="Read get_scene_info or filtered list_objects before edits. Reuse this connection after success. On conflicts re-read and replan. Prefer mesh_sections and mesh_check to repeated images. Poll studio_changes with its cursor.",
+    instructions="Start each task with scene_brief(query=..., task=short current goal) to show your work in Cinema 4D. Update studio_focus on milestones and finish with state=done or blocked. On repeated scene_brief reads pass the previous key as if_unchanged. Reuse this connection after success. On conflicts re-read and replan. Prefer mesh_sections and mesh_check to repeated images. Poll studio_changes with its cursor.",
 )
 
 
@@ -50,6 +50,36 @@ async def batch_transform(
             "command": "batch_transform",
             "revision": revision,
             "updates": [u.model_dump() for u in updates],
+        }
+    )
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def material_audit(
+    query: Annotated[str, Field(max_length=160)] = "",
+    limit: Annotated[int, Field(ge=1, le=50)] = 12,
+) -> dict[str, Any]:
+    """Find materials by name, standard color and channels, direct object assignments and missing texture links. Zero direct assignments does not imply unused. Use inspect_redshift_materials for node graphs."""
+    return await request({"command": "material_audit", "query": query, "limit": limit})
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def scene_brief(
+    query: Annotated[str, Field(max_length=160)] = "",
+    selected_only: bool = False,
+    limit: Annotated[int, Field(ge=0, le=50)] = 8,
+    if_unchanged: str = "",
+    task: Annotated[str, Field(max_length=160)] = "",
+) -> dict[str, Any]:
+    """One read for scene counts, frame, selection, cameras, materials and matching objects. Name substring ignores case. Explicit meshes include points and faces. Pass the prior key to skip an identical result."""
+    return await request(
+        {
+            "command": "scene_brief",
+            "query": query,
+            "selected_only": selected_only,
+            "limit": limit,
+            "if_unchanged": if_unchanged,
+            "task": task,
         }
     )
 
@@ -498,9 +528,24 @@ async def animate_camera(
 
 
 @mcp.tool()
-async def execute_python_script(script: str) -> dict[str, Any]:
-    """Run trusted Cinema 4D Python with doc, c4d and captured stdout. Prefer structured reads. Direct os/subprocess imports and exec/eval calls are restricted. Changes can survive errors. Inspect before retrying."""
-    return await request({"command": "execute_python", "script": script})
+async def execute_python_script(
+    script: str,
+    max_chars: Annotated[int, Field(ge=0, le=65536)] = 2048,
+    task: Annotated[str, Field(max_length=160)] = "",
+) -> dict[str, Any]:
+    """Run trusted Cinema 4D Python with doc, c4d and captured stdout. Prefer structured reads. Direct os/subprocess imports and exec/eval calls are restricted. Changes can survive errors. Inspect before retrying. max_chars limits stdout, 0 silences it."""
+    r = await request({"command": "execute_python", "script": script, "task": task})
+    output = r.get("output", "")
+    if len(output) > max_chars:
+        half = max_chars // 2
+        r["output"] = (
+            output[:half] + "…" + output[-(max_chars - half - 1) :]
+            if max_chars >= 3
+            else output[:max_chars]
+        )
+        r["truncated"] = True
+        r["captured_chars"] = len(output)
+    return r
 
 
 @mcp.tool()
@@ -593,12 +638,17 @@ async def get_selection() -> dict[str, Any]:
 
 
 @mcp.tool()
-async def studio_focus(activity: str, object_name: str = "") -> dict[str, Any]:
-    """Report a short progress update. Optionally focus the following editor on an existing object."""
+async def studio_focus(
+    activity: str,
+    object_name: str = "",
+    state: Literal["working", "done", "blocked"] = "working",
+) -> dict[str, Any]:
+    """Show the task on the Cinema 4D panel. Set state=done or blocked to clear it. Optional object_name follows an existing object."""
     return await request(
         {
             "command": "studio_focus",
             "activity": activity[:180],
+            "state": state,
             "object_name": object_name,
         }
     )
@@ -630,6 +680,7 @@ async def scene_health() -> dict[str, Any]:
 @mcp.tool()
 async def execute_steps(
     steps: Annotated[list[str], Field(min_length=1, max_length=64)],
+    max_chars: Annotated[int, Field(ge=0, le=128000)] = 4096,
 ) -> dict[str, Any]:
     """Run trusted, independent Python snippets in sequence, yielding the UI between them. No shared locals.
     Prior steps remain applied if interrupted. Inspect the scene before resuming.
@@ -637,6 +688,8 @@ async def execute_steps(
     import asyncio
 
     results = []
+    remaining = max_chars
+    cut = []
     for number, source in enumerate(steps, 1):
         try:
             result = await request(
@@ -650,10 +703,16 @@ async def execute_steps(
             raise ToolError(
                 f"Step {number}/{len(steps)} failed. {number - 1} prior steps completed and were not rolled back. Inspect before retrying. {exc}"
             ) from exc
-        results.append(result["output"][:2000])
+        part = result["output"][: min(remaining, 2000)]
+        if result.get("truncated") or len(part) < len(result["output"]):
+            cut.append(number)
+        if max_chars:
+            results.append(part)
+        remaining -= len(part)
         await asyncio.sleep(0.04)
     return {
-        "completed": len(results),
+        "completed": len(steps),
+        **({"truncated_steps": cut} if cut else {}),
         "outputs": results,
         "revision": result["revision"],
     }

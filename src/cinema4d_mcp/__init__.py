@@ -1,6 +1,6 @@
 """Cinema 4D MCP Server - Connect Claude to Cinema 4D"""
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 from . import server
 

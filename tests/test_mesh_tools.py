@@ -193,3 +193,29 @@ class MeshTests(unittest.IsolatedAsyncioTestCase):
             r.structured_content["sections"],
             [[0, 0, 1, 0, 0], [1, 0, 1.5, 0.5, 0.5], [3, None, None, None, None]],
         )
+
+    async def test_cached_mesh_revalidates_before_reusing_geometry(self):
+        data = {
+            "revision": "a",
+            "mesh_key": "a:4",
+            "points": [[0, 0, 0], [1, 0, 0], [0, 1, 0]],
+            "faces": [[0, 1, 2]],
+        }
+        self.bridge.side_effect = [
+            data,
+            {"unchanged": True, "revision": "a"},
+            dict(
+                data,
+                revision="b",
+                mesh_key="b:5",
+                points=[[0, 0, 0], [5, 0, 0], [0, 1, 0]],
+            ),
+        ]
+        await self.call("mesh_check", {"object_id": "42"})
+        second = await self.call(
+            "mesh_sections", {"object_id": "42", "axis": "x", "stations": [0]}
+        )
+        self.assertFalse(second.is_error)
+        self.assertEqual(self.bridge.call_args.args[0]["if_unchanged"], "a:4")
+        changed = await self.call("mesh_check", {"object_id": "42"})
+        self.assertEqual(changed.structured_content["size"][0], 5)
