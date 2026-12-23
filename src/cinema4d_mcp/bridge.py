@@ -2,8 +2,9 @@
 
 import asyncio
 import json
-import uuid
 import os
+import uuid
+from contextvars import ContextVar
 from pathlib import Path
 
 from mcp.server.mcpserver.exceptions import ToolError
@@ -11,7 +12,21 @@ from mcp.server.mcpserver.exceptions import ToolError
 from .config import C4D_HOST, C4D_PORT
 
 _revision = None
+_session_id = uuid.uuid4().hex
 _lock = asyncio.Lock()
+_client = ContextVar("client", default="MCP")
+
+
+async def identify_client(ctx, call_next):
+    # Display label only. Never use a client-supplied name as authorization.
+    params = ctx.session.client_params
+    info = getattr(params, "client_info", None)
+    label = os.getenv("C4D_CLIENT_NAME") or getattr(info, "name", None) or "MCP"
+    token = _client.set(" ".join(label.split())[:48])
+    try:
+        return await call_next(ctx)
+    finally:
+        _client.reset(token)
 
 
 async def request(command):
@@ -30,6 +45,8 @@ async def request(command):
         payload = dict(
             command,
             token=token,
+            client_name=_client.get(),
+            session_id=_session_id,
             request_id=operation,
             studio_run=os.environ.get("C4D_STUDIO_RUN", ""),
             revision=command.get("revision", _revision),
@@ -65,6 +82,10 @@ async def request(command):
             "studio_changes",
             "get_selection",
             "scene_health",
+            "diagnostic_view",
+            "mesh_read",
+            "scene_compare",
+            "scene_checkpoint",
         ):
             _revision = reply["revision"]
         return reply

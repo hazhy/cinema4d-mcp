@@ -335,3 +335,45 @@ class StudioTests(unittest.TestCase):
         worker.mail.put.assert_called_once_with((42, True))
         ui.HideElement.assert_called_with(256, True)
         self.api.gui.MessageDialog.assert_not_called()
+
+    def test_incremental_history_uses_client_names_and_no_skipped_page(self):
+        self.st.submit("Build")
+        for i in range(6):
+            self.st.activity(
+                {"command": "add_primitive", "client_name": "claude-code"},
+                None,
+                self.doc,
+                {"guid": str(i)},
+            )
+        first = self.st.read(
+            {"command": "studio_changes", "limit": 2, "since": 0}, self.doc, None
+        )
+        self.assertEqual(first["cursor"], 2)
+        self.assertEqual(first["changes"][0]["agent"], "Claude")
+        second = self.st.read(
+            {
+                "command": "studio_changes",
+                "limit": 2,
+                "since": 2,
+                "include_tasks": False,
+            },
+            self.doc,
+            None,
+        )
+        self.assertEqual([r["seq"] for r in second["changes"]], [3, 4])
+        self.assertEqual(second["tasks"], [])
+
+    def test_failed_script_records_warning_without_confirmed_edit(self):
+        self.st.submit("Inspect")
+        j = self.st.selected
+        self.st.activity(
+            {"command": "execute_python"},
+            j,
+            self.doc,
+            {"error": "private script contents", "partial_edits_possible": True},
+        )
+        changes = self.st.read({"command": "studio_changes"}, self.doc, None)["changes"]
+        self.assertEqual(len(changes), 1)
+        self.assertIn("partial", changes[0]["action"])
+        self.assertNotIn("private", str(changes))
+        self.assertFalse(j.get("edits"))

@@ -42,11 +42,11 @@ class QueueTests(unittest.TestCase):
         self.obj.GetGUID.return_value = 17
         self.obj.GetDown.return_value = self.obj.GetNext.return_value = None
         self.doc.GetFirstObject.return_value = self.obj
-        edit = dict(
-            command="batch_transform",
-            revision=version,
-            updates=[{"id": "17", "position": [1, 2, 3]}],
-        )
+        edit = {
+            "command": "batch_transform",
+            "revision": version,
+            "updates": [{"id": "17", "position": [1, 2, 3]}],
+        }
         self.assertEqual(self.call(**edit)["updated"], 1)
         self.assertIn("conflict", self.call(**edit)["error"])
         self.obj.SetRelPos.assert_called_once()
@@ -90,3 +90,92 @@ class QueueTests(unittest.TestCase):
                     studio_run="r",
                 )
                 self.assertEqual(j["edits"], 1)
+
+    def test_script_revision_uses_hierarchy_and_rejects_stale_writes(self):
+        self.doc.GetFirstObject.return_value = None
+        self.doc.GetMaterials.return_value = []
+        self.doc.GetHDirty.return_value = 1
+        rev = self.call(command="get_scene_info")["revision"]
+        for _ in range(2):
+            result = self.call(
+                command="execute_python",
+                revision=rev,
+                script="print(doc.GetFirstObject())",
+            )
+            self.assertEqual(result["revision"], rev)
+        self.doc.GetHDirty.return_value = 2
+        self.assertIn(
+            "conflict",
+            self.call(command="execute_python", revision=rev, script="print(0)")[
+                "error"
+            ],
+        )
+        fresh = self.call(command="get_scene_info")["revision"]
+        self.doc.GetHDirty.side_effect = [2, 3]
+        result = self.call(
+            command="execute_python",
+            revision=fresh,
+            script="raise ValueError('partial')",
+        )
+        self.assertIn("partial", result["error"])
+        self.assertNotEqual(result["revision"], fresh)
+
+    def test_undo_only_original_client_can_reverse_last_batch(self):
+        from tests.offline import Document
+
+        doc = Document(1)
+        c4d.documents.GetActiveDocument.return_value = doc
+        doc.first.GetRelPos = lambda: c4d.Vector(9, 8, 7)
+        c4d.Vector.side_effect = lambda x, y, z: Mock(x=x, y=y, z=z)
+        self.addCleanup(setattr, c4d.Vector, "side_effect", None)
+        rev = self.call(command="get_scene_info")["revision"]
+        r = self.call(
+            command="batch_transform",
+            session_id="A",
+            revision=rev,
+            updates=[{"id": "0", "position": [1, 2, 3]}],
+        )
+        cmd = {
+            "command": "undo_step",
+            "revision": r["revision"],
+            "step_id": r["undo_id"],
+        }
+        self.assertIn("error", self.call(**cmd, session_id="B"))
+        self.assertEqual(self.call(**cmd, session_id="A")["updated"], 1)
+        self.assertEqual(doc.first.position.x, 9)
+        self.assertIn("error", self.call(**cmd, session_id="A"))
+
+    def test_checkpoint_detects_rename_and_releases(self):
+        from tests.offline import Document
+
+        doc = Document(2)
+        c4d.documents.GetActiveDocument.return_value = doc
+        doc.GetClone = lambda: Document(2)
+        rev = self.call(command="get_scene_info")["revision"]
+        checkpoint = self.call(command="scene_checkpoint", revision=rev)[
+            "checkpoint_id"
+        ]
+        doc.first.GetName = lambda: "Door"
+        r = self.call(command="scene_compare", checkpoint_id=checkpoint)
+        self.assertEqual(r["counts"]["changed"], 1)
+        self.assertEqual(r["changes"][0]["fields"], ["name"])
+        self.call(command="scene_compare", checkpoint_id=checkpoint, release=True)
+        self.assertIn(
+            "error", self.call(command="scene_compare", checkpoint_id=checkpoint)
+        )
+
+    def test_stale_page_must_restart(self):
+        from tests.offline import Document
+
+        doc = Document(3)
+        c4d.documents.GetActiveDocument.return_value = doc
+        page = self.call(command="list_objects", page=True, limit=1)
+        doc.GetHDirty = lambda flags: 1
+        err = self.call(
+            command="list_objects",
+            page=True,
+            limit=1,
+            offset=page["next_offset"],
+            revision=page["revision"],
+        )
+        self.assertIn("Restart", err["error"])

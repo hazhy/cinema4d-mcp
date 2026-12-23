@@ -1,6 +1,6 @@
 """
 Cinema 4D MCP Server Plugin
-Studio bridge 0.3.0 with Cinema 4D 2024.2 compatibility
+Studio bridge 0.4.0 with Cinema 4D 2024.2 compatibility
 """
 
 import c4d
@@ -202,46 +202,181 @@ class C4DSocketServer(threading.Thread):
         except (ReferenceError,RuntimeError):
             return False
 
+    def scene_stamp(self, doc):
+        # GetDirty(DATA) alone misses child transforms, renames and mesh changes.
+        hierarchy = (
+            doc.GetHDirty(c4d.HDIRTYFLAGS_ALL) if hasattr(doc, "GetHDirty") else None
+        )
+        return (
+            doc.GetDirty(c4d.DIRTYFLAGS_DATA),
+            hierarchy,
+            doc.GetTime().GetFrame(doc.GetFps()),
+        )
+
+    def extension(self, name):
+        # Maxon loads .pyp files outside a package. Resolve siblings explicitly.
+        import importlib.util
+
+        if not hasattr(self, "_extensions"):
+            self._extensions = {}
+        if name not in self._extensions:
+            spec = importlib.util.spec_from_file_location(
+                name, Path(__file__).with_name(name + ".py")
+            )
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            self._extensions[name] = module
+        return self._extensions[name]
+
     def dispatch(self, command):
         doc = c4d.documents.GetActiveDocument()
         if not doc:
             raise ValueError("No active document")
-        stamp = doc.GetDirty(c4d.DIRTYFLAGS_DATA)
-        if not self.same_doc(self.document,doc) or stamp != self.dirty:
+        stamp = self.scene_stamp(doc)
+        if not self.same_doc(self.document, doc) or stamp != self.dirty:
             self.document, self.dirty = doc, stamp
             self.revision = uuid.uuid4().hex
             self._guid_to_name_registry.clear()
             self._name_to_guid_registry.clear()
-        runtime=getattr(self,"studio",None)
-        task=None
+        runtime = getattr(self, "studio", None)
+        task = None
+        op = command["command"]
         if runtime:
-            task=runtime.get_job(command,doc)
-            info=runtime.read(command,doc,task)
+            task = runtime.get_job(command, doc)
+            info = runtime.read(command, doc, task)
             if info is not None:
-                return dict(info,revision=self.revision)
-        write=command["command"] not in ("get_scene_info","list_objects","inspect_redshift_materials")
+                return dict(info, revision=self.revision)
+        write = op not in (
+            "get_scene_info",
+            "list_objects",
+            "inspect_redshift_materials",
+            "mesh_read",
+            "diagnostic_view",
+            "scene_compare",
+            "scene_checkpoint",
+        )
+        before = self.revision
+        if (
+            op == "list_objects"
+            and command.get("offset")
+            and command.get("revision") != before
+        ):
+            raise ValueError("Scene changed during pagination. Restart from offset 0.")
+        if op == "undo_step":
+            step = getattr(self, "_last_batch", None)
+            if not step or step[:3] != (
+                before,
+                command.get("session_id"),
+                command.get("step_id"),
+            ):
+                raise ValueError(
+                    "Only the original connection can undo its latest unchanged batch"
+                )
+            command = dict(command, command="batch_transform", updates=step[3])
         if write:
-            if command.get("revision") != self.revision:
-                raise ValueError("Scene conflict. Read get_scene_info or list_objects and replan.")
-            if runtime:runtime.authorize(command,task,doc)
-            # Rotate before work so even a partial failure invalidates old plans.
+            if command.get("revision") != before:
+                raise ValueError(
+                    "Scene conflict. Read get_scene_info or list_objects and replan."
+                )
+            if runtime:
+                runtime.authorize(command, task, doc)
+            # Invalidate before execution. Restore only for demonstrably unchanged scripts.
             self.revision = uuid.uuid4().hex
             c4d.StopAllThreads()
-        if runtime and command["command"] in ("create_take","assign_layer"):
-            result=runtime.variant(doc,command)
+        if runtime and op in ("create_take", "assign_layer"):
+            result = runtime.variant(doc, command)
+        elif op in ("mesh_read", "mesh_import"):
+            result = self.extension("mesh_tools").handle(c4d, self, doc, command)
+        elif op == "diagnostic_view":
+            result = self.extension("diagnostic_views").handle(c4d, self, doc, command)
+        elif op in ("scene_compare", "scene_checkpoint", "recover_step"):
+            result = self.extension("scene_steps").handle(c4d, self, doc, command)
+        elif op == "list_objects" and command.get("page"):
+            result = self.object_page(doc, command)
         else:
             result = self._execute(command)
-        if write and runtime and self.same_doc(doc,c4d.documents.GetActiveDocument()):
-            try:
-                # Script inspections take an exclusive slot but may leave the document unchanged.
-                if command["command"] != "execute_python" or stamp != doc.GetDirty(c4d.DIRTYFLAGS_DATA):
-                    runtime.activity(command,task,doc,result)
-            except Exception:record_error()
-        if self.same_doc(doc,c4d.documents.GetActiveDocument()):
-            self.dirty = doc.GetDirty(c4d.DIRTYFLAGS_DATA)
+        if self.same_doc(doc, c4d.documents.GetActiveDocument()):
+            self.dirty = self.scene_stamp(doc)
+            if not write and stamp != self.dirty:
+                self.revision = uuid.uuid4().hex
+            if (
+                op == "execute_python"
+                and self.dirty == stamp
+                and stamp[1] is not None
+                and not result.get("partial_edits_possible")
+            ):
+                self.revision = before
+            if write and runtime and self.revision != before:
+                try:
+                    runtime.activity(command, task, doc, result)
+                except Exception:
+                    record_error()
         else:
             self.document = None
+        if op == "execute_python":
+            result["scene_changed"] = self.revision != before
+            if result.get("partial_edits_possible") and stamp == self.dirty:
+                result["scene_changed"] = None
+            if result.get("error") and result["scene_changed"]:
+                result["error"] = (
+                    "Scene changed before failure. Inspect before retry. "
+                    + result["error"]
+                )
+        inverse = result.pop("_inverse", None)
+        if op == "batch_transform" and inverse and command.get("session_id"):
+            result["undo_id"] = uuid.uuid4().hex
+            self._last_batch = (
+                self.revision,
+                command["session_id"],
+                result["undo_id"],
+                inverse,
+            )
         return dict(result, revision=self.revision)
+
+    def object_page(self, doc, command):
+        query = command.get("query", "").casefold()
+        kind = command.get("kind", "").casefold()
+        ids = set(command.get("ids") or [])
+        offset, limit = command.get("offset", 0), command.get("limit", 50)
+        rows = []
+        skipped = 0
+        for obj in self._iter_scene_objects(doc.GetFirstObject()):
+            if query and query not in obj.GetName().casefold():
+                continue
+            if ids and str(obj.GetGUID()) not in ids:
+                continue
+            if kind and kind not in obj.GetTypeName().casefold():
+                continue
+            if skipped < offset:
+                skipped += 1
+                continue
+            if limit and len(rows) == limit:
+                return {"objects": rows, "next_offset": offset + limit}
+            row = {
+                "id": str(obj.GetGUID()),
+                "name": obj.GetName(),
+                "type": obj.GetTypeName(),
+            }
+            if not command.get("compact", True):
+                row.update(
+                    type_id=obj.GetType(),
+                    parent_id=str(obj.GetUp().GetGUID()) if obj.GetUp() else None,
+                )
+                for key, vec in (
+                    ("position", obj.GetAbsPos()),
+                    ("rotation", obj.GetRelRot()),
+                    ("scale", obj.GetAbsScale()),
+                ):
+                    row[key] = [
+                        round(math.degrees(v) if key == "rotation" else v, 6)
+                        for v in (vec.x, vec.y, vec.z)
+                    ]
+                if obj.GetType() == c4d.Opolygon:
+                    row.update(
+                        points=obj.GetPointCount(), polygons=obj.GetPolygonCount()
+                    )
+            rows.append(row)
+        return {"objects": rows, "next_offset": None}
 
     def batch_transform(self, updates):
         """Validate every target before touching any object. One traversal, one undo."""
@@ -250,7 +385,11 @@ class C4DSocketServer(threading.Thread):
         changes = {}
         for update in updates:
             key, xyz = update["id"], update["position"]
-            if key in changes or len(xyz) != 3 or not all(math.isfinite(v) for v in xyz):
+            if (
+                key in changes
+                or len(xyz) != 3
+                or not all(math.isfinite(v) for v in xyz)
+            ):
                 raise ValueError("Duplicate ID or invalid coordinates")
             changes[key] = c4d.Vector(*xyz)
         doc = self.document
@@ -263,15 +402,22 @@ class C4DSocketServer(threading.Thread):
                 targets[key] = obj
         if targets.keys() != changes.keys():
             raise ValueError("Missing object. Refresh list_objects.")
-        doc.StartUndo()
+        inverse = []
+        if all(hasattr(obj, "GetRelPos") for obj in targets.values()):
+            for key, obj in targets.items():
+                pos=obj.GetRelPos()
+                inverse.append({"id":key,"position":[pos.x,pos.y,pos.z]})
+        if doc.StartUndo() is False:
+            raise RuntimeError("Could not start transform undo")
         try:
             for key, obj in targets.items():
-                doc.AddUndo(c4d.UNDOTYPE_CHANGE, obj)
+                if doc.AddUndo(c4d.UNDOTYPE_CHANGE, obj) is False:
+                    raise RuntimeError("Undo registration failed. Earlier transforms may remain")
                 obj.SetRelPos(changes[key])
         finally:
             doc.EndUndo()
             c4d.EventAdd()
-        return {"updated": len(targets)}
+        return {"updated": len(targets), "_inverse":inverse}
 
     def _execute(self, command):
         if command["command"] == "batch_transform":
@@ -345,11 +491,15 @@ class C4DSocketServer(threading.Thread):
         """Handle get_scene_info command."""
         doc = c4d.documents.GetActiveDocument()
 
-        # Get scene information
+        count=polygons=0
+        for obj in self._iter_scene_objects(doc.GetFirstObject()):
+            count+=1
+            if obj.GetType()==c4d.Opolygon:
+                polygons+=obj.GetPolygonCount()
         scene_info = {
             "filename": doc.GetDocumentName() or "Untitled",
-            "object_count": self.count_objects(doc),
-            "polygon_count": self.count_polygons(doc),
+            "object_count": count,
+            "polygon_count": polygons,
             "material_count": len(doc.GetMaterials()),
             "current_frame": doc.GetTime().GetFrame(doc.GetFps()),
             "fps": doc.GetFps(),
@@ -2683,58 +2833,134 @@ class C4DSocketServer(threading.Thread):
         )
         return result
 
-    def handle_execute_python(self, command):
-        """Handle execute_python command with improved output capturing and error handling."""
-        code = command.get("code", "")
-        if not code:
-            # Try alternative parameter names
-            code = command.get("script", "")
-            if not code:
-                self.log(
-                    "[C4D PYTHON] Error: No Python code provided in 'code' or 'script' parameters"
+    @staticmethod
+    def _compile_script(code):
+        # A guard against unintended calls in trusted scripts, not a sandbox.
+        # Validate Python syntax, not comments, strings or substrings of names.
+        import ast
+
+        if not isinstance(code, str) or not code.strip():
+            raise ValueError("No Python code provided")
+        tree = ast.parse(code, filename="<script>")
+
+        def restricted_module(name):
+            root = (name or "").split(".")[0]
+            return root if root in {"os", "subprocess"} else None
+
+        for node in ast.walk(tree):
+            blocked = None
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    blocked = restricted_module(alias.name)
+                    if blocked:
+                        break
+            elif isinstance(node, ast.ImportFrom):
+                blocked = restricted_module(node.module)
+            elif isinstance(node, (ast.Name, ast.Attribute)):
+                name = node.id if isinstance(node, ast.Name) else node.attr
+                if name in {"subprocess", "eval", "exec"}:
+                    blocked = name
+                elif (
+                    isinstance(node, ast.Attribute)
+                    and name == "system"
+                    and isinstance(node.value, ast.Name)
+                    and node.value.id == "os"
+                ):
+                    blocked = "os.system"
+            elif isinstance(node, ast.Call) and node.args:
+                func = node.func
+                name = getattr(func, "id", None) or getattr(func, "attr", None)
+                target = node.args[0]
+                if (
+                    name in {"__import__", "import_module"}
+                    and isinstance(target, ast.Constant)
+                    and isinstance(target.value, str)
+                ):
+                    blocked = restricted_module(target.value)
+            if blocked:
+                raise ValueError(
+                    f"Restricted Python operation '{blocked}' on line {node.lineno}"
                 )
-                return {"error": "No Python code provided"}
+        return compile(tree, "<script>", "exec")
 
-        # Trusted local scripts only. Keyword checks do not provide isolation.
-        # Check for potentially harmful imports or functions
-        for banned_keyword in [
-            "os.system",
-            "subprocess",
-            "exec(",
-            "eval(",
-            "import os",
-            "from os import",
-        ]:
-            if banned_keyword in code:
-                return {
-                    "error": f"Security: Banned keyword found in code: {banned_keyword}"
-                }
+    def handle_execute_python(self, command):
+        """Execute a trusted script with bounded output and explicit failure semantics."""
+        try:
+            code = self._compile_script(command.get("code") or command.get("script"))
+        except (
+            SyntaxError,
+            ValueError,
+            RecursionError,
+            TypeError,
+            OverflowError,
+        ) as exc:
+            return {
+                "error": f"Script did not run: {str(exc)[:1024]}",
+                "execution_started": False,
+                "partial_edits_possible": False,
+            }
 
-        self.log(f"[C4D PYTHON] Executing Python code")
-
+        from contextlib import redirect_stdout
         from io import StringIO
 
-        class Output(StringIO):
+        console = sys.stdout
+        owner = threading.get_ident()
+
+        class Capture:
+            # Imported modules use their own globals. Redirect ordinary stdout
+            # for this UI-thread call only, forwarding unrelated console output.
             truncated = False
 
             def write(self, text):
-                remaining = max(0, 65536 - self.tell())
+                if threading.get_ident() != owner or sys.stdout is not self:
+                    return console.write(text)
+                remaining = 65536 - output.tell()
                 if len(text) > remaining:
                     self.truncated = True
-                return super().write(text[:remaining])
+                output.write(text[:remaining])
+                return len(text)
 
-        with Output() as output:
-            def capture(*args, **kwargs):
-                kwargs.setdefault("file", output)
-                print(*args, **kwargs)
+            def __getattr__(self, name):
+                return getattr(console, name)
 
-            scope = dict(c4d=c4d, math=math, time=time, json=json,
-                         random=__import__("random"), doc=self.document, print=capture)
+        capture = Capture()
+        with StringIO() as output:
+            scope = dict(
+                c4d=c4d,
+                math=math,
+                time=time,
+                json=json,
+                random=__import__("random"),
+                doc=self.document,
+            )
             try:
-                exec(code, scope)
-            except Exception as exc:
-                return {"error": f"Python execution error: {exc}", "output": output.getvalue()}
-            return {"success": True, "output": output.getvalue(), "truncated": output.truncated}
+                with redirect_stdout(capture):
+                    exec(code, scope)
+            except (Exception, SystemExit, KeyboardInterrupt) as exc:
+                # Arbitrary scripts need explicit SDK undo records. Blindly calling
+                # DoUndo here could undo a previous user's work.
+                tb = exc.__traceback__
+                while tb.tb_next:
+                    tb = tb.tb_next
+                location = (
+                    f"{Path(tb.tb_frame.f_code.co_filename).name}, line {tb.tb_lineno}"
+                )
+                text = output.getvalue()
+                message = (
+                    f"Python execution error at {location}: {type(exc).__name__}: {str(exc)[:1024]}. "
+                    "Execution started. Edits may have been applied and were not rolled back. "
+                    "Inspect the scene before retrying."
+                )
+                if text:
+                    message += "\nCaptured output (last 512 chars): " + text[-512:]
+                return {
+                    "error": message,
+                    "execution_started": True,
+                    "partial_edits_possible": True,
+                    "output": text,
+                    "truncated": capture.truncated,
+                }
+            return {"success": True, "output": output.getvalue(), "truncated": capture.truncated}
 
     def handle_create_mograph_cloner(self, command):
         """Handle create_mograph_cloner command with context and fixed parameter names."""
@@ -7106,7 +7332,16 @@ class AgentPanel(gui.GeDialog):
             self.cache = key
             self.FreeChildren(209)
             for i, name in enumerate(
-                ("Geometry", "Materials", "Lighting", "Animation", "Codex"), 1
+                (
+                    "Geometry",
+                    "Materials",
+                    "Lighting",
+                    "Animation",
+                    "Codex",
+                    "Claude",
+                    "MCP",
+                ),
+                1,
             ):
                 self.AddChild(209, i, ("● " if name in active else "") + name)
                 if role == name:
@@ -7162,7 +7397,7 @@ class AgentPanel(gui.GeDialog):
         try:
             st = boot()
             doc = c4d.documents.GetActiveDocument()
-            roles = ("Geometry", "Materials", "Lighting", "Animation", "Codex")
+            roles = ("Geometry", "Materials", "Lighting", "Animation", "Codex", "Claude", "MCP")
             text = self.GetString(231).strip()
             if uid == 254:
                 uid = self.options(st)

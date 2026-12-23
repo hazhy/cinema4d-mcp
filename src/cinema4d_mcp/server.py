@@ -1,27 +1,36 @@
 """Cinema 4D tools for MCP over stdio."""
 
 import math
-from typing import Any, Dict, List, Optional
+from typing import Annotated, Any, Dict, List, Optional
 
 from mcp import types
 from mcp.server import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field
-from typing import Annotated
 
-from .bridge import request
+from . import diagnostic_views, mesh_tools
+from .bridge import identify_client, request
 from .config import C4D_HOST, C4D_PORT
-from .utils import check_c4d_connection
 from .legacy import (
     C4DConnection,
-    send_to_c4d,
     c4d_connection_context,
     format_c4d_response,
+    send_to_c4d,
 )
+from .utils import check_c4d_connection
 
 mcp = MCPServer(
     name="Cinema4D",
-    instructions="Read get_scene_info or list_objects before editing. Refresh after conflicts.",
+    middleware=[identify_client],
+    instructions="Read get_scene_info or filtered list_objects before edits. Reuse this connection after success. On conflicts re-read and replan. Prefer mesh_sections and mesh_check to repeated images. Poll studio_changes with its cursor.",
 )
+
+
+diagnostic_views.register(mcp, request)
+mesh_tools.register(mcp, request)
+
+
+READ_ONLY = types.ToolAnnotations(read_only_hint=True, open_world_hint=False)
 
 
 class Transform(BaseModel):
@@ -45,7 +54,7 @@ async def batch_transform(
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 async def get_scene_info() -> dict[str, Any]:
     """Get information about the current Cinema 4D scene."""
     return await request({"command": "get_scene_info"})
@@ -95,10 +104,30 @@ async def modify_object(object_name: str, properties: Dict[str, Any]) -> dict[st
     )
 
 
-@mcp.tool()
-async def list_objects() -> dict[str, Any]:
-    """List scene objects with IDs and transforms. Refreshes scene revision."""
-    return await request({"command": "list_objects"})
+@mcp.tool(annotations=READ_ONLY)
+async def list_objects(
+    query: str = "",
+    kind: str = "",
+    ids: Annotated[list[str], Field(max_length=512)] | None = None,
+    offset: Annotated[int, Field(ge=0)] = 0,
+    limit: Annotated[int, Field(ge=0, le=1000)] = 50,
+    compact: bool = True,
+) -> dict[str, Any]:
+    """Find objects by name/type substring or IDs. Follow next_offset. compact=false adds transforms. For legacy full detail use limit=0, compact=false without filters."""
+    if not any((query, kind, ids, offset, limit, compact)):
+        return await request({"command": "list_objects"})
+    return await request(
+        {
+            "command": "list_objects",
+            "page": True,
+            "query": query,
+            "kind": kind,
+            "ids": ids,
+            "offset": offset,
+            "limit": limit,
+            "compact": compact,
+        }
+    )
 
 
 @mcp.tool()
@@ -470,29 +499,7 @@ async def animate_camera(
 
 @mcp.tool()
 async def execute_python_script(script: str) -> dict[str, Any]:
-    """
-    Execute a Python script in Cinema 4D's Python environment.
-
-    This is the most reliable tool for non-trivial operations — it gives full access
-    to the c4d API and avoids wrapper/schema mismatches that can affect other tools.
-
-    Args:
-        script: Python code to execute in Cinema 4D. Has access to `c4d` and
-            `c4d.modules.mograph` modules.
-
-    Important usage notes:
-        - For animated/MoGraph data, always call doc.ExecutePasses() after SetTime():
-            doc.SetTime(c4d.BaseTime(frame, fps))
-            doc.ExecutePasses(None, True, True, True, c4d.BUILDFLAGS_NONE)
-        - For MoGraph/effector data, iterate frames sequentially (0..N) rather than
-          jumping directly to a later frame — sequential stepping produces more
-          faithful results.
-        - Security restrictions block certain keywords: import os, subprocess, exec(, eval(.
-          Keep scripts within the c4d API surface.
-        - For heavy operations (dense frame loops, complex MoGraph scenes), split work
-          into multiple smaller scripts rather than one large monolith.
-        - Use print() to return results — output is captured and returned.
-    """
+    """Run trusted Cinema 4D Python with doc, c4d and captured stdout. Prefer structured reads. Direct os/subprocess imports and exec/eval calls are restricted. Changes can survive errors. Inspect before retrying."""
     return await request({"command": "execute_python", "script": script})
 
 
@@ -579,7 +586,7 @@ def get_connection_status() -> str:
 mcp_app = mcp
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 async def get_selection() -> dict[str, Any]:
     """Inspect selected objects, materials, tags, timeline, active tool and take."""
     return await request({"command": "get_selection"})
@@ -597,13 +604,24 @@ async def studio_focus(activity: str, object_name: str = "") -> dict[str, Any]:
     )
 
 
-@mcp.tool()
-async def studio_changes(since: int = 0) -> dict[str, Any]:
-    """List recorded MCP operations and agent task states in this document. Pass the prior cursor."""
-    return await request({"command": "studio_changes", "since": since})
+@mcp.tool(annotations=READ_ONLY)
+async def studio_changes(
+    since: Annotated[int, Field(ge=0)] = 0,
+    limit: Annotated[int, Field(ge=1, le=200)] = 20,
+    include_tasks: bool = False,
+) -> dict[str, Any]:
+    """Read one event page. Pass cursor as since for the next poll. Request task summaries only when needed."""
+    return await request(
+        {
+            "command": "studio_changes",
+            "since": since,
+            "limit": limit,
+            "include_tasks": include_tasks,
+        }
+    )
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 async def scene_health() -> dict[str, Any]:
     """Summarize object counts, duplicate names and largest polygon meshes."""
     return await request({"command": "scene_health"})
@@ -620,13 +638,18 @@ async def execute_steps(
 
     results = []
     for number, source in enumerate(steps, 1):
-        result = await request(
-            {
-                "command": "execute_python",
-                "script": source,
-                "activity": f"Step {number}/{len(steps)}",
-            }
-        )
+        try:
+            result = await request(
+                {
+                    "command": "execute_python",
+                    "script": source,
+                    "activity": f"Step {number}/{len(steps)}",
+                }
+            )
+        except (ToolError, OSError, TimeoutError) as exc:
+            raise ToolError(
+                f"Step {number}/{len(steps)} failed. {number - 1} prior steps completed and were not rolled back. Inspect before retrying. {exc}"
+            ) from exc
         results.append(result["output"][:2000])
         await asyncio.sleep(0.04)
     return {
@@ -648,3 +671,38 @@ async def assign_layer(name: str, object_ids: list[str]) -> dict[str, Any]:
     return await request(
         {"command": "assign_layer", "name": name, "object_ids": object_ids}
     )
+
+
+@mcp.tool()
+async def scene_checkpoint() -> dict[str, Any]:
+    """Keep a detached recovery copy before risky edits. Two slots, 30 minutes. Keep the returned ID."""
+    return await request({"command": "scene_checkpoint"})
+
+
+@mcp.tool()
+async def scene_compare(
+    checkpoint_id: str,
+    limit: Annotated[int, Field(ge=0, le=200)] = 25,
+    release: bool = False,
+) -> dict[str, Any]:
+    """Compare active objects with a checkpoint by ID, hierarchy, name, world matrix and editable mesh data. No material or animation comparison. release=true discards the copy instead."""
+    return await request(
+        {
+            "command": "scene_compare",
+            "checkpoint_id": checkpoint_id,
+            "limit": limit,
+            "release": release,
+        }
+    )
+
+
+@mcp.tool()
+async def recover_step(checkpoint_id: str) -> dict[str, Any]:
+    """Open the checkpoint in a new active document. Keeps original open. Relative assets may require relinking."""
+    return await request({"command": "recover_step", "checkpoint_id": checkpoint_id})
+
+
+@mcp.tool()
+async def undo_step(step_id: str) -> dict[str, Any]:
+    """Reverse the latest batch_transform by its undo_id from this connection. Fails after intervening edits."""
+    return await request({"command": "undo_step", "step_id": step_id})

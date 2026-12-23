@@ -1,5 +1,6 @@
 import sys
 import unittest
+
 from mcp import Client, StdioServerParameters, types
 
 
@@ -23,6 +24,22 @@ class Protocol(unittest.IsolatedAsyncioTestCase):
                 }
                 <= {tool.name for tool in tools}
             )
+            exposed = {t.name: t for t in tools}
+            self.assertTrue(
+                {
+                    "mesh_import",
+                    "mesh_export",
+                    "mesh_sections",
+                    "mesh_check",
+                    "diagnostic_view",
+                    "scene_compare",
+                    "scene_checkpoint",
+                    "undo_step",
+                    "recover_step",
+                }
+                <= exposed.keys()
+            )
+            self.assertTrue(exposed["list_objects"].annotations.read_only_hint)
             for tool in tools:
                 self.assertNotIn("ctx", tool.input_schema.get("properties", {}))
 
@@ -58,9 +75,10 @@ class Protocol(unittest.IsolatedAsyncioTestCase):
     async def test_unauthorized_socket_is_rejected(self):
         import asyncio
         import json
+
         from tests.offline import fixture
 
-        async with fixture(1) as (client, doc):
+        async with fixture(1) as (_client, doc):
             reader, writer = await asyncio.open_connection("127.0.0.1", doc.port)
             try:
                 writer.write(b'{"command":"get_scene_info","request_id":"x"}\n')
@@ -70,3 +88,25 @@ class Protocol(unittest.IsolatedAsyncioTestCase):
             finally:
                 writer.close()
                 await writer.wait_closed()
+
+    async def test_filtered_page_and_script_reads(self):
+        from tests.offline import fixture
+
+        async with fixture(40) as (client, doc):
+            r = (
+                await client.call_tool(
+                    "list_objects",
+                    {"query": "ITEM 1", "limit": 2, "offset": 1, "compact": True},
+                )
+            ).structured_content
+            self.assertEqual([o["id"] for o in r["objects"]], ["10", "11"])
+            self.assertEqual(r["next_offset"], 3)
+            self.assertLess(len(str(r)), 500)
+            self.assertEqual(doc.client_name, "claude-code")
+            for _ in range(2):
+                read = (
+                    await client.call_tool(
+                        "execute_python_script", {"script": "print(doc.GetFps())"}
+                    )
+                ).structured_content
+                self.assertEqual(read["revision"], r["revision"])

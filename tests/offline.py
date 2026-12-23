@@ -3,18 +3,34 @@
 import asyncio
 import os
 import queue
-import tempfile
-from pathlib import Path
 import sys
+import tempfile
 from contextlib import asynccontextmanager
+from pathlib import Path
 
-from mcp import Client, StdioServerParameters
-from tests.test_plugin import plugin, c4d
+from mcp import Client, StdioServerParameters, types
+
+from tests.test_plugin import c4d, plugin
 
 
 class Object:
     def __init__(self, index, sibling):
         self.index, self.sibling, self.position = index, sibling, None
+
+    def GetUp(self):
+        return None
+
+    def GetMg(self):
+        from types import SimpleNamespace
+
+        v = SimpleNamespace(x=0, y=0, z=0)
+        return SimpleNamespace(off=v, v1=v, v2=v, v3=v)
+
+    def GetName(self):
+        return f"Item {self.index}"
+
+    def GetTypeName(self):
+        return "Cube"
 
     def GetGUID(self):
         return self.index
@@ -50,6 +66,9 @@ class Document:
     def GetFps(self):
         return 30
 
+    def GetHDirty(self, flags):
+        return 0
+
     def GetDirty(self, flags):
         return 0
 
@@ -78,6 +97,14 @@ async def fixture(count):
     loop = asyncio.get_running_loop()
     server = plugin["C4DSocketServer"](queue.Queue(), port=0)
 
+    submit = server.submit
+
+    def observe(command, deadline):
+        doc.client_name = command.get("client_name")
+        return submit(command, deadline)
+
+    server.submit = observe
+
     def notify(*args):
         loop.call_soon_threadsafe(server.pump)
         loop.call_soon_threadsafe(ready.set)
@@ -103,7 +130,12 @@ async def fixture(count):
                 "C4D_PORT": str(port),
             },
         )
-        async with Client(params, mode="2026-07-28", raise_exceptions=True) as client:
+        async with Client(
+            params,
+            mode="2026-07-28",
+            client_info=types.Implementation(name="claude-code", version="1"),
+            raise_exceptions=True,
+        ) as client:
             await client.call_tool("get_scene_info")
             yield client, doc
     finally:
