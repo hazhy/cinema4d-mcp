@@ -1,4 +1,5 @@
 """Compatibility helpers for callers of the original synchronous API."""
+import os
 import socket
 import json
 import math
@@ -9,8 +10,12 @@ from contextlib import asynccontextmanager
 
 
 
-from .config import C4D_HOST, C4D_PORT
+from .config import C4D_HOST
 from .utils import logger, check_c4d_connection
+
+
+# The original unframed API only works with the legacy listener.
+C4D_PORT = int(os.getenv("C4D_PORT", "5555"))
 
 
 @dataclass

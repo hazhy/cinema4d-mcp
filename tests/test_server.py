@@ -82,5 +82,12 @@ class TestC4DTools(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(command["include_graph"], False)
 
 
+class LegacyTransport(unittest.TestCase):
+    def test_legacy_default_uses_unframed_listener(self):
+        import os
+        from cinema4d_mcp import legacy
+        self.assertEqual(legacy.C4D_PORT, int(os.getenv("C4D_PORT", "5555")))
+
+
 if __name__ == "__main__":
     unittest.main()

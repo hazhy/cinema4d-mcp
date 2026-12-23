@@ -38,7 +38,19 @@ assert codex, "Install Codex CLI first"
 PYTHON
 ```
 
-Drag the panel handle beside **Objects** and **Takes** until the tab insertion marker appears. Use the sliders icon for queue, scene and connection options. The title and status line show ● running, + queued and ! needing review. Enter one task per line and choose **Queue**. Auto assignment uses keywords. Up to three different roles can plan at once. Choose **Serial** for one worker or **Wait for previous** for a dependency chain. Reserved selections and paused work hold their target IDs. Shared or destructive operations such as scripts require exclusive access. Protection is advisory for indirect edits, shared materials and ambiguous names.
+Drag the panel handle beside **Objects** and **Takes** until the tab insertion marker appears. Use the sliders icon for queue, scene and connection options. The title and status line show ● running, + queued and ! needing review. **New chat** starts a separate Studio worker for each nonempty line. **Reply** continues the selected worker and keeps multiple lines together. Neither action forwards a message to an external Codex desktop thread. Auto assignment uses keywords. **Serial** defaults to one active worker. **Parallel** lets up to three different roles plan at once. Choose **Wait for previous** for a dependency chain. Reserved selections and paused work hold their target IDs. Shared or destructive operations such as scripts require exclusive access. Protection is advisory for indirect edits, shared materials and ambiguous names.
+
+### Worker permissions
+
+Choose access above **New chat**. The choice applies to new workers until changed or the panel is initialized again. Replies and retries retain their worker's setting. To change an existing worker, pause it, choose an access level and use **Apply new chat permissions** in the sliders menu, then resume. This also works on queued tasks. Each launch sets its own [Codex app-server policy](https://developers.openai.com/codex/app-server/). Studio leaves your global Codex settings alone.
+
+| Choice | Codex approval / sandbox | Behavior |
+| --- | --- | --- |
+| Standard | on-request / read-only | Common editing tools are preapproved. Select a worker marked Approval and use Allow once or Decline in the panel. |
+| Always allow C4D | never / read-only | Preapproves additional Studio tools including scripts and rendering. Worker shell stays off. |
+| Full access | never / danger-full-access | Enables shell and unsandboxed files and network. Select this only for trusted work. |
+
+Cinema 4D Python runs in the host application and can access files independently of the Codex sandbox. Treat script permission as powerful. Unrelated MCP services and apps remain disabled. The two elevated modes do not automatically accept arbitrary interactive questions. Unsupported interactions fail. Managed policies, OS permissions and Studio reservation checks still apply. Studio blocks worker document save and load tools. A worker with unrestricted machine access is fully trusted and can operate outside those tools.
 
 Choose a role in the upper menu for its latest edit, or Codex for external edits. In a Perspective editor view with Default Camera, use the icons from left to right. To add them directly to the viewport, drag each command from the [Command Manager](https://help.maxon.net/c4d/2024/en-us/Content/html/5224.html) into the editor as a HUD command. Placement and layout saving are manual.
 
@@ -51,7 +63,7 @@ Choose a role in the upper menu for its latest edit, or Codex for external edits
 
 Manual navigation suspends tracking. Focus updates arrive at tool boundaries. A long native command can still freeze the viewport.
 
-Select a task to review events or use the reply arrow to steer or continue its thread. Pause interrupts the turn. Resume starts another turn against the current scene. Cancellation leaves existing edits intact. Changing documents pauses running tasks. After restarting Cinema 4D, old tasks are history only. A completed turn with no recorded edit is flagged for review.
+Select a task to review events or use the reply arrow to steer or continue its thread. Pause interrupts the turn. Resume starts another turn against the current scene. Cancellation leaves existing edits intact. Changing documents pauses running tasks. After restarting Cinema 4D, old tasks are history only. A completed turn with no recorded edit or any reported failed C4D tool is flagged for review, even if the agent later retries. Previews and snapshots do not count as edits. Scripts use the document dirty counter as a conservative signal, which can miss changes. Review the actual result before retrying blocked dependents. The original synchronous Python compatibility client still targets the legacy listener on port 5555 unless C4D_PORT is set.
 
 Use **Preview copy** to work in a duplicate before assigning tasks. **Checkpoint** saves a clone under the application support folder in `jobs`. **Open latest copy** opens the latest checkpoint across all documents. These are scene files, without external assets. Prompt history is stored locally in `jobs/history.json`. Clearing the panel leaves checkpoints and Codex sessions intact.
 

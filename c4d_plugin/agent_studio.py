@@ -61,6 +61,19 @@ def add_line(job, line):
     job["log"] = (job["log"] + [str(line)[:3000]])[-40:]
 
 
+ACCESS = {"ask": "Standard", "scene": "Always allow C4D", "full": "Full access"}
+
+
+def worker_policy(task):
+    level = task.get("access", "ask")
+    if level not in ACCESS:
+        raise ValueError("Unknown Studio permission level")
+    return {
+        "approvalPolicy": "on-request" if level == "ask" else "never",
+        "sandbox": "danger-full-access" if level == "full" else "read-only",
+    }
+
+
 class Run:
     """One app-server subprocess per active turn, isolated from the UI thread."""
 
@@ -94,9 +107,11 @@ class Run:
         folder = DATA / self.task["id"]
         folder.mkdir(exist_ok=True)
         # No shell interpolation of user prompts, no unrelated MCPs.
+        permissions = worker_policy(self.task)
+        full = self.task.get("access") == "full"
         opts = {
             "features.apps": False,
-            "features.shell_tool": False,
+            "features.shell_tool": full,
             "agents.enabled": False,
             "mcp_servers.cinema4d.enabled": True,
             "mcp_servers.cinema4d.command": cfg["python"],
@@ -104,8 +119,7 @@ class Run:
             "mcp_servers.cinema4d.env.C4D_STUDIO_RUN": self.key,
             "mcp_servers.cinema4d.tool_timeout_sec": 320,
         }
-        # Only task-local scene operations. Shell, files, scripts and unrelated tools
-        # are outside this list. Never change approval settings in the user profile.
+        # The standard allowlist stays process-local. Never edit the user profile.
         for name in (
             "get_scene_info",
             "get_selection",
@@ -133,6 +147,17 @@ class Run:
             "group_objects",
         ):
             opts[f"mcp_servers.cinema4d.tools.{name}.approval_mode"] = "approve"
+        if permissions["approvalPolicy"] == "never":
+            for name in (
+                "execute_python_script",
+                "execute_steps",
+                "render_preview",
+                "render_frame",
+                "snapshot_scene",
+                "assign_layer",
+                "create_take",
+            ):
+                opts[f"mcp_servers.cinema4d.tools.{name}.approval_mode"] = "approve"
         import tomllib
 
         config = Path.home() / ".codex/config.toml"
@@ -195,6 +220,13 @@ class Run:
             "Finish with a short summary of verified changes and any limitations. "
             f"Selection at submission: {t['names']}. Reserved IDs: {t['targets']}."
         )
+        if full:
+            policy = policy.replace(
+                "Use only cinema4d MCP.", "Use cinema4d MCP for all scene work."
+            ).replace(
+                "Do not access files or other apps.",
+                "Use shell and files only as needed for the requested task.",
+            )
         call(
             1,
             "initialize",
@@ -252,8 +284,7 @@ class Run:
                         "thread/resume" if resume else "thread/start",
                         cwd=str(folder),
                         developerInstructions=policy,
-                        approvalPolicy="on-request",
-                        sandbox="read-only",
+                        **permissions,
                         **resume,
                     )
                 elif m["id"] == 2:
@@ -275,6 +306,7 @@ class Run:
                         method == "mcpServer/elicitation/request"
                         and data.get("serverName") == "cinema4d"
                         and data.get("mode") == "form"
+                        and permissions["approvalPolicy"] == "on-request"
                     ):
                         self.emit("approval", (m["id"], data.get("message", "")[:1800]))
                     else:
@@ -289,6 +321,15 @@ class Run:
                     item = data.get("item", {})
                     if item.get("type") == "agentMessage":
                         self.emit("log", item["text"])
+                    elif (
+                        item.get("type") == "mcpToolCall"
+                        and item.get("server") == "cinema4d"
+                    ) and (
+                        item.get("status") == "failed"
+                        or item.get("error")
+                        or (item.get("result") or {}).get("isError")
+                    ):
+                        self.emit("tool_failed", item.get("tool", "unknown"))
                 elif method == "turn/completed":
                     final = data["turn"]
                     err = final.get("error") or {}
@@ -310,6 +351,8 @@ class Run:
 
 
 class Studio:
+    access_levels = ACCESS
+
     def __init__(self, api, server):
         global c4d
         c4d = api
@@ -317,9 +360,10 @@ class Studio:
         server.studio = self
         self.events = queue.Queue()
         self.runs = {}
+        self.approvals = {}
         self.docs = {}
         self.jobs = []
-        self.limit = 3
+        self.limit = 1
         self.selected = None
         self.notice = "Ready"
         self.changes = deque(maxlen=200)
@@ -330,6 +374,7 @@ class Studio:
         self.goal = None
         self.last_move = 0
         self.focuses = {}
+        self.follow_task = None
         self.agent_cameras = {}
         self.last_role = None
         self.camera_target = None
@@ -353,10 +398,15 @@ class Studio:
         tmp.replace(HISTORY)
         self.dirty = False
 
-    def submit(self, text, role="Auto", chain=False, reserve=True, previous=None):
+    def submit(
+        self, text, role="Auto", chain=False, reserve=True, previous=None, access="ask"
+    ):
+        worker_policy({"access": access})
         doc = c4d.documents.GetActiveDocument()
         selection = doc.GetActiveObjects(0) if reserve else []
-        tasks = [s.strip() for s in text.splitlines() if s.strip()]
+        tasks = [
+            s.strip() for s in ([text] if previous else text.splitlines()) if s.strip()
+        ]
         if not tasks:
             raise ValueError("Type a task first")
         if len(tasks) > 32:
@@ -383,6 +433,7 @@ class Studio:
                 "scene": doc.GetDocumentName(),
                 "after": prior["id"] if prior and chain else "",
                 "thread": previous or "",
+                "access": access,
                 "created": time.time(),
             }
             self.jobs.append(item)
@@ -395,6 +446,7 @@ class Studio:
         self.persist()
 
     def finish(self, j, state, reason):
+        self.approvals.pop(j["run"], None)
         run = self.runs.pop(j["run"], None)
         if run:
             run.mail.put("")
@@ -408,6 +460,19 @@ class Studio:
                 self.finish(j, "Interrupted", "Studio stopped")
         self.persist()
 
+    def pending(self, j):
+        requests = self.approvals.get(j["run"]) if j else None
+        return requests[0][1] if requests else ""
+
+    def answer(self, j, allow):
+        if not self.pending(j) or j["run"] not in self.runs:
+            raise ValueError("No pending request")
+        if not same(self.docs.get(j["id"]), c4d.documents.GetActiveDocument()):
+            raise ValueError("Task document is no longer active")
+        req, _ = self.approvals[j["run"]].popleft()
+        self.runs[j["run"]].mail.put((req, allow))
+        self.notice = "Allowed once" if allow else "Declined"
+
     def tick(self):
         while not self.events.empty():
             key, kind, value = self.events.get_nowait()
@@ -416,20 +481,29 @@ class Studio:
             j = next(k for k in self.jobs if k["run"] == key)
             if kind == "approval":
                 req, message = value
-                ok = bool(message) and c4d.gui.QuestionDialog(
-                    j["role"] + " requests permission\n" + message
-                )
-                if key in self.runs:
-                    self.runs[key].mail.put((req, ok))
+                if message:
+                    self.approvals.setdefault(key, deque()).append((req, message))
+                    self.notice = j["role"] + " needs approval"
+                else:
+                    self.runs[key].mail.put((req, False))
                 continue
             if kind == "thread":
                 j["thread"] = value
             elif kind == "log":
+                j["summary"] = str(value)[:1000]
                 add_line(j, value)
+            elif kind == "tool_failed":
+                j["failed_tool"] = value
+                add_line(j, "Tool failed: " + value)
             else:
+                if kind == "Complete" and j.get("failed_tool"):
+                    kind = "Review"
+                    value = "Check failed tool before continuing: " + j["failed_tool"]
                 if kind == "Complete" and not j.get("edits"):
                     kind = "Review"
                     value = "No verified scene edits. Review the agent reply."
+                if kind != "Complete":
+                    j["summary"] = value
                 self.finish(j, kind, value)
             self.dirty = True
         doc = c4d.documents.GetActiveDocument()
@@ -458,7 +532,14 @@ class Studio:
                 if j["state"] == "Complete" or same(self.docs.get(j["id"]), doc)
             ]
             for j in next_jobs(eligible, self.limit):
-                j.update(state="Running", run=uuid.uuid4().hex, edits=0, reads=0)
+                j.update(
+                    state="Running",
+                    run=uuid.uuid4().hex,
+                    edits=0,
+                    reads=0,
+                    failed_tool="",
+                    summary="",
+                )
                 add_line(j, "Starting Codex")
                 self.dirty = True
                 self.runs[j["run"]] = Run(j, self.events)
@@ -474,7 +555,15 @@ class Studio:
         j = self.selected
         if not j:
             raise ValueError("Choose a task")
-        if action == "cancel":
+        if action == "access":
+            if j["state"] not in ("Queued", "Paused"):
+                raise ValueError("Pause a running worker or choose a queued task first")
+            if not same(self.docs.get(j["id"]), c4d.documents.GetActiveDocument()):
+                raise ValueError("Task document is no longer active")
+            worker_policy({"access": text})
+            j["access"] = text
+            add_line(j, "Permissions changed to " + ACCESS[text])
+        elif action == "cancel":
             self.finish(j, "Cancelled", "Cancelled. Applied edits remain.")
         elif action == "pause" and j["state"] in ("Queued", "Running"):
             self.finish(j, "Paused", "Paused at the current scene state")
@@ -488,13 +577,15 @@ class Studio:
             else:
                 if not same(self.docs.get(j["id"]), c4d.documents.GetActiveDocument()):
                     raise ValueError("Start a fresh task for a different document")
-                self.submit(text, j["role"], previous=j["thread"])
+                self.submit(
+                    text, j["role"], previous=j["thread"], access=j.get("access", "ask")
+                )
         elif action == "resume" and j["state"] not in ("Queued", "Running"):
             if not same(self.docs.get(j["id"]), c4d.documents.GetActiveDocument()):
                 raise ValueError("Reopen the original document or submit as a new task")
             j.update(
                 state="Queued",
-                after="",
+                after="" if j["state"] == "Blocked" else j["after"],
                 instruction="Reinspect the current scene. Continue unfinished work only. "
                 + j.get("instruction", j["prompt"]),
             )
@@ -514,21 +605,21 @@ class Studio:
         return j
 
     def targets(self, cmd):
-        ids = {u["id"] for u in cmd.get("updates", [])}
+        ids = {str(u["id"]).strip() for u in cmd.get("updates", [])}
         for key in ("guid", "object_id", "target_id"):
             if cmd.get(key):
-                ids.add(str(cmd[key]))
+                ids.add(str(cmd[key]).strip())
         for key in ("object_name", "target_name", "camera_name", "cloner_name", "name"):
             name = cmd.get(key)
             if name and not (
                 key in ("object_name", "name")
                 and cmd["command"] in ("add_primitive", "create_light", "create_camera")
             ):
-                obj = self.current.SearchObject(name)
+                obj = self.server.find_object_by_name(self.current, name)
                 if obj:
                     ids.add(str(obj.GetGUID()))
-                elif str(name).lstrip("-").isdigit():
-                    ids.add(str(name))
+                elif str(name).strip().lstrip("-").isdigit():
+                    ids.add(str(name).strip())
         return ids
 
     def protection(self, doc):
@@ -583,6 +674,16 @@ class Studio:
             or result.get("success") is False
         ):
             return
+        if name in (
+            "snapshot_scene",
+            "render_frame",
+            "render_preview",
+            "save_scene",
+        ) or (
+            name == "modify_object"
+            and result.get("object", {}).get("modified_properties") == {}
+        ):
+            return
         owner = j["role"] if j else "Codex"
         label = cmd.get("activity") or name.replace("_", " ")
         ids = set()
@@ -601,13 +702,19 @@ class Studio:
                 ):
                     if val.get(k):
                         ids.add(str(val[k]))
-        obj = doc.SearchObject(cmd["object_name"]) if cmd.get("object_name") else None
+        obj = (
+            self.server.find_object_by_name(doc, cmd["object_name"])
+            if not ids and cmd.get("object_name")
+            else None
+        )
         if not ids and obj:
             ids.add(str(obj.GetGUID()))
         if not ids and name == "execute_python":
             ids = {str(o.GetGUID()) for o in doc.GetActiveObjects(0)}
         if ids:
             self.focuses[owner] = (doc, ids)
+            if j:
+                j["focus"] = list(ids)
             if name in ("create_camera", "animate_camera"):
                 for candidate in self.server._iter_scene_objects(doc.GetFirstObject()):
                     if str(candidate.GetGUID()) in ids and candidate.CheckType(
@@ -647,7 +754,9 @@ class Studio:
     def read(self, cmd, doc, j):
         name = cmd["command"]
         if name == "studio_focus":
-            if cmd.get("object_name") and not doc.SearchObject(cmd["object_name"]):
+            if cmd.get("object_name") and not self.server.find_object_by_name(
+                doc, cmd["object_name"]
+            ):
                 raise ValueError("Focus target not found")
             self.activity(cmd, j, doc, {})
             return {"reported": True}
@@ -660,7 +769,13 @@ class Studio:
                     if same(d, doc) and v["seq"] > cmd.get("since", 0)
                 ],
                 "tasks": [
-                    {k: x[k] for k in ("role", "state", "prompt")}
+                    dict(
+                        {k: x[k] for k in ("id", "role", "state", "prompt", "after")},
+                        access=x.get("access", "ask"),
+                        edits=x.get("edits", 0),
+                        awaiting_approval=bool(self.pending(x)),
+                        summary=x.get("summary", ""),
+                    )
                     for x in self.jobs
                     if same(self.docs.get(x["id"]), doc)
                 ][-20:],
@@ -770,8 +885,8 @@ class Studio:
         ]
         if not objects:
             raise ValueError("No tracked objects remain for this task")
-        self.focuses[j["role"]] = (doc, keys)
         self.track(j["role"])
+        self.follow_task = {"focus": keys}
         self.notice = "Edited: " + ", ".join(o.GetName() for o in objects)[:64]
 
     def checkpoint(self, restore=False):
@@ -833,7 +948,10 @@ class Studio:
             self.selected = next(
                 (j for j in matches if j["state"] == "Running"), matches[0]
             )
-        self.track(role)
+        if matches:
+            self.track_task(self.selected)
+        else:
+            self.track(role)
 
     def viewport(self, action):
         doc = c4d.documents.GetActiveDocument()
@@ -876,7 +994,12 @@ class Studio:
                 self.camera_pinned = same(target, doc.GetActiveObject())
                 self.notice = "Camera pose · " + target.GetName()
 
+    def track_task(self, j):
+        self.track(j["role"])
+        self.follow_task = j
+
     def track(self, role):
+        self.follow_task = None
         self.camera_target = None
         self.camera_pinned = False
         doc = c4d.documents.GetActiveDocument()
@@ -977,7 +1100,16 @@ class Studio:
                 self.last_matrix = camera.GetMg()
                 c4d.EventAdd()
             return
-        focus = self.focuses.get(self.follow)
+        if self.follow_task is not None:
+            ids = self.follow_task.get("focus") or self.follow_task.get("touched")
+            if not ids:
+                return
+            if not self.follow_cache or self.follow_cache[0][1] != set(ids):
+                focus = (doc, set(ids))
+            else:
+                focus = self.follow_cache[0]
+        else:
+            focus = self.focuses.get(self.follow)
         if not focus or not same(focus[0], doc):
             return
         if time.monotonic() - self.last_move > 0.2:

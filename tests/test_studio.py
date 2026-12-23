@@ -186,3 +186,152 @@ class StudioTests(unittest.TestCase):
         st.camera_target = object()
         self.assertTrue(plugin["checked"](st, "camera"))
         self.assertFalse(plugin["checked"](st, "follow"))
+
+    def test_reservation_matches_native_resolution(self):
+        from tests.test_plugin import plugin
+
+        obj = self.doc.GetActiveObjects()[0]
+        self.server._iter_scene_objects.return_value = [obj]
+        self.server.find_object_by_name = plugin[
+            "C4DSocketServer"
+        ].find_object_by_name.__get__(self.server)
+        self.st.submit("Build")
+        self.st.action("pause")
+        for fields in ({"object_name": " 模型 "}, {"guid": " 42 "}):
+            with self.assertRaisesRegex(ValueError, "Reserved"):
+                self.st.authorize(
+                    dict(command="modify_object", **fields), None, self.doc
+                )
+
+    def test_pause_preserves_prerequisite(self):
+        self.st.submit("Build\nLight", chain=True, reserve=False)
+        self.st.action("pause")
+        self.st.action("resume")
+        self.assertEqual(next_jobs(self.st.jobs, 3), self.st.jobs[:1])
+        self.assertEqual(self.st.limit, 1)
+
+    def test_no_false_completions(self):
+        self.st.submit("test")
+        j = self.st.selected
+        for name in (
+            "snapshot_scene",
+            "render_preview",
+            "render_frame",
+            "save_scene",
+            "modify_object",
+        ):
+            self.st.activity(
+                {"command": name}, j, self.doc, {"object": {"modified_properties": {}}}
+            )
+        self.assertFalse(j.get("edits"))
+        self.st.activity(
+            {"command": "add_primitive"}, j, self.doc, {"object": {"guid": "14"}}
+        )
+        j.update(run="r", state="Running")
+        self.st.runs["r"] = Mock()
+        self.st.events.put(("r", "tool_failed", "apply_material"))
+        self.st.events.put(("r", "Complete", "completed"))
+        self.st.tick()
+        task = self.st.read({"command": "studio_changes"}, self.doc, None)["tasks"][0]
+        self.assertEqual(task["state"], "Review")
+        self.assertEqual(task["edits"], 1)
+        self.assertIn("apply_material", task["summary"])
+
+    def test_access_is_scoped_to_task(self):
+        self.st.submit("Build", access="full")
+        j = self.st.selected
+        self.assertEqual(
+            studio.worker_policy(j),
+            {"approvalPolicy": "never", "sandbox": "danger-full-access"},
+        )
+        j.update(thread="abc", state="Complete")
+        self.st.action("steer", "edit\nmore")
+        self.assertEqual(len(self.st.jobs), 2)
+        self.assertEqual(self.st.selected["access"], "full")
+        self.st.submit("Light")
+        self.assertEqual(
+            studio.worker_policy(self.st.selected),
+            {"approvalPolicy": "on-request", "sandbox": "read-only"},
+        )
+        self.assertEqual(
+            studio.worker_policy({"access": "scene"}),
+            {"approvalPolicy": "never", "sandbox": "read-only"},
+        )
+        with self.assertRaises(ValueError):
+            self.st.submit("Bad", access="unknown")
+
+    def test_inspect_preserves_live_role_focus(self):
+        self.st.submit("First\nSecond", role="Geometry")
+        first, second = self.st.jobs
+        first["touched"] = ["42"]
+        second["state"] = "Running"
+        self.server._iter_scene_objects.return_value = self.doc.GetActiveObjects()
+        self.st.activity(
+            {"command": "add_primitive"}, second, self.doc, {"object": {"guid": "55"}}
+        )
+        self.st.inspect(first)
+        self.assertEqual(self.st.focuses["Geometry"][1], {"55"})
+
+    def test_approval_does_not_block_dispatch_or_leak_to_retries(self):
+        self.st.submit("Build")
+        j = self.st.selected
+        j.update(run="r", state="Running")
+        run = self.st.runs["r"] = Mock()
+        self.st.events.put(("r", "approval", (8, "Allow script?")))
+        self.st.events.put(("r", "approval", (9, "Allow render?")))
+        self.st.tick()
+        self.api.gui.QuestionDialog.assert_not_called()
+        self.assertEqual(self.st.pending(j), "Allow script?")
+        run.mail.put.assert_not_called()
+        self.st.answer(j, True)
+        run.mail.put.assert_called_once_with((8, True))
+        self.assertEqual(self.st.pending(j), "Allow render?")
+        self.st.action("pause")
+        self.assertFalse(self.st.pending(j))
+        with self.assertRaises(ValueError):
+            self.st.answer(j, True)
+
+    def test_access_change_requires_stopped_worker(self):
+        self.st.submit("One\nTwo")
+        self.st.selected["state"] = "Running"
+        with self.assertRaisesRegex(ValueError, "Pause"):
+            self.st.action("access", "full")
+        self.st.action("pause")
+        self.st.action("access", "full")
+        self.st.action("resume")
+        self.assertEqual([j["access"] for j in self.st.jobs], ["ask", "full"])
+
+    def test_panel_new_chat_and_inline_approval(self):
+        from tests.test_plugin import plugin
+
+        panel = plugin["AgentPanel"]
+        ns = panel.Command.__globals__
+        self.enterContext(
+            patch.dict(ns, studio=self.st, c4d=self.api, gui=self.api.gui)
+        )
+        ui = Mock()
+        ui.icons = {}
+        ui.approval = None
+        ui.GetString.return_value = "Inspect mesh"
+        ui.GetInt32.side_effect = lambda uid: {232: 1, 255: 3}[uid]
+        ui.refresh.side_effect = lambda: panel.refresh(ui)
+        self.api.gui.QuestionDialog.return_value = False
+        panel.Command(ui, 255, None)
+        ui.SetInt32.assert_any_call(255, 1)
+        self.api.gui.QuestionDialog.return_value = True
+        panel.Command(ui, 255, None)
+        panel.Command(ui, 236, None)
+        j = self.st.selected
+        self.assertEqual(j["access"], "full")
+        self.st.submit("Build")
+        j = self.st.selected
+        j.update(run="worker", state="Running")
+        worker = self.st.runs["worker"] = Mock()
+        self.st.events.put(("worker", "approval", (42, "Allow tool?")))
+        self.st.tick()
+        ui.refresh()
+        ui.HideElement.assert_any_call(256, False)
+        panel.Command(ui, 257, None)
+        worker.mail.put.assert_called_once_with((42, True))
+        ui.HideElement.assert_called_with(256, True)
+        self.api.gui.MessageDialog.assert_not_called()

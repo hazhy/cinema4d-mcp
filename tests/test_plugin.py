@@ -63,3 +63,30 @@ class QueueTests(unittest.TestCase):
         )
         self.assertIn("10000", result["output"])
         self.assertLess(len(str(result)), 1024)
+
+    def test_script_read_does_not_claim_edit(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from c4d_plugin import agent_studio
+
+        root = Path(self.enterContext(TemporaryDirectory()))
+        with patch.multiple(agent_studio, DATA=root, HISTORY=root / "history.json"):
+            self.doc.GetDocumentName.return_value = "Read.c4d"
+            self.doc.GetActiveObjects.return_value = []
+            st = agent_studio.Studio(c4d, self.server)
+            st.submit("Check", reserve=False)
+            j = st.selected
+            j.update(run="r", state="Running")
+            st.runs["r"] = Mock()
+            with patch.object(self.server, "_execute", return_value={"success": True}):
+                rev = self.call(command="get_scene_info")["revision"]
+                self.call(command="execute_python", revision=rev, studio_run="r")
+                self.assertFalse(j.get("edits"))
+                self.doc.GetDirty.side_effect = [0, 1, 1]
+                self.call(
+                    command="execute_python",
+                    revision=self.server.revision,
+                    studio_run="r",
+                )
+                self.assertEqual(j["edits"], 1)

@@ -232,7 +232,10 @@ class C4DSocketServer(threading.Thread):
         else:
             result = self._execute(command)
         if write and runtime and self.same_doc(doc,c4d.documents.GetActiveDocument()):
-            try:runtime.activity(command,task,doc,result)
+            try:
+                # Script inspections take an exclusive slot but may leave the document unchanged.
+                if command["command"] != "execute_python" or stamp != doc.GetDirty(c4d.DIRTYFLAGS_DATA):
+                    runtime.activity(command,task,doc,result)
             except Exception:record_error()
         if self.same_doc(doc,c4d.documents.GetActiveDocument()):
             self.dirty = doc.GetDirty(c4d.DIRTYFLAGS_DATA)
@@ -6994,9 +6997,18 @@ class AgentPanel(gui.GeDialog):
             inith=45,
             style=c4d.DR_MULTILINE_READONLY | c4d.DR_MULTILINE_WORDWRAP,
         )
+        self.GroupBegin(256, fill, 2, 1)
+        self.AddButton(257, fill, name="Allow once")
+        self.AddButton(258, fill, name="Decline")
+        self.GroupEnd()
+        self.approval = None
+        self.HideElement(256, True)
         self.AddMultiLineEditText(
             231, fill, initw=200, inith=38, style=c4d.DR_MULTILINE_WORDWRAP
         )
+        self.AddComboBox(255, fill)
+        for i, label in enumerate(boot().access_levels.values(), 1):
+            self.AddChild(255, i, "New chat · " + label)
         self.GroupBegin(0, fill, 4, 1)
         for uid, labels in [
             (232, ("Auto", "Geometry", "Materials", "Lighting", "Animation")),
@@ -7006,7 +7018,7 @@ class AgentPanel(gui.GeDialog):
             for i, label in enumerate(labels):
                 self.AddChild(uid, i + 1, label)
         self.tool(237, "reply", "Send input to the selected task")
-        self.AddButton(236, fill, name="Queue")
+        self.AddButton(236, fill, name="New chat")
         self.GroupEnd()
         self.GroupEnd()
         return True
@@ -7016,6 +7028,7 @@ class AgentPanel(gui.GeDialog):
             st = boot()
             self.reserve = True
             self.chain = False
+            self.SetInt32(255, 1)
             self.SetInt32(232, 1)
             self.SetInt32(233, 1 if st.limit == 3 else 2)
             self.refresh()
@@ -7031,6 +7044,7 @@ class AgentPanel(gui.GeDialog):
             (235, "Wait for previous" + ("&c&" if self.chain else "")),
             (0, ""),
             (246, "Inspect edits"),
+            (259, "Apply new chat permissions to selected queued or paused task"),
             (224, "Pause all"),
             (225, "Resume all"),
             (226, "Stop all"),
@@ -7055,7 +7069,16 @@ class AgentPanel(gui.GeDialog):
         st = studio
         doc = c4d.documents.GetActiveDocument()
         j = st.selected
+        pending = st.pending(j)
+        approval = (j["run"], st.approvals[j["run"]][0][0]) if pending else None
+        if approval != self.approval:
+            self.approval = approval
+            self.HideElement(256, not pending)
+            self.LayoutChanged(256)
         title = badge(st.jobs)
+        waiting = sum(bool(st.pending(k)) for k in st.jobs)
+        if waiting:
+            title += f"  ?{waiting}"
         if title != self.title:
             self.SetTitle(title)
             self.title = title
@@ -7076,7 +7099,7 @@ class AgentPanel(gui.GeDialog):
             tuple(active),
             st.follow,
             st.camera_target is not None,
-            tuple((k["id"], k["state"]) for k in st.jobs),
+            tuple((k["id"], k["state"], bool(st.pending(k))) for k in st.jobs),
             j["id"] if j else None,
         )
         if key != self.cache:
@@ -7100,7 +7123,7 @@ class AgentPanel(gui.GeDialog):
                 self.SetInt32(204, 1)
             for i, k in self.lookup.items():
                 self.AddChild(
-                    204, i, f"{k['state']} · {k['role']} · {k['prompt'][:26]}"
+                    204, i, f"{'Approval' if st.pending(k) else k['state']} · {k['role']} · {k['prompt'][:26]}"
                 )
                 if k is j:
                     self.SetInt32(204, i)
@@ -7122,13 +7145,15 @@ class AgentPanel(gui.GeDialog):
                     ),
                 )
         body = (
-            "Enter one task per line below.\nChoose Queue to start.\n\nPick an agent above to follow its edits."
+            "Enter one task per line below.\nNew chat starts a worker. Reply continues the selected worker.\n\nPick an agent above to follow its edits."
             if not j
             else (
-                f"{j['role']}  ·  {j['state']}  ·  {j.get('edits', 0)} edits\n{j['prompt']}\n\n"
+                f"{j['role']}  ·  {j['state']}  ·  {st.access_levels[j.get('access', 'ask')]}  ·  {j.get('edits', 0)} edits\n{j['prompt']}\n\n"
                 + "\n".join(reversed(j["log"][-12:]))
             )
         )
+        if pending:
+            body = f"{j['role']} requests permission\n{pending}\n\n" + body
         if self.detail != body:
             self.SetString(205, body)
             self.detail = body
@@ -7143,7 +7168,11 @@ class AgentPanel(gui.GeDialog):
                 uid = self.options(st)
                 if uid <= 0:
                     return True
-            if uid == 234:
+            if uid in (257, 258):
+                j = st.selected
+                if st.pending(j) and self.approval == (j["run"], st.approvals[j["run"]][0][0]):
+                    st.answer(j, uid == 257)
+            elif uid == 234:
                 self.reserve = not self.reserve
             elif uid == 235:
                 self.chain = not self.chain
@@ -7151,11 +7180,10 @@ class AgentPanel(gui.GeDialog):
                 st.selected = self.lookup.get(self.GetInt32(204))
                 st.last_role = None
                 if (
-                    st.follow
-                    and st.selected
+                    st.selected
                     and st.server.same_doc(st.docs.get(st.selected["id"]), doc)
                 ):
-                    st.track(st.selected["role"])
+                    st.track_task(st.selected)
             elif uid == 209:
                 index = self.GetInt32(209)
                 if 1 <= index <= len(roles):
@@ -7187,17 +7215,32 @@ class AgentPanel(gui.GeDialog):
                         and j["state"] == "Paused"
                         and st.server.same_doc(st.docs.get(j["id"]), doc)
                     ):
-                        j["state"] = "Queued"
-                        st.dirty = True
+                        st.selected = j
+                        st.action("resume")
                 st.selected = previous
             elif uid == 233:
                 st.limit = 1 if self.GetInt32(233) == 2 else 3
+            elif uid == 255:
+                level = self.GetInt32(255)
+                if level in (2, 3):
+                    warning = ("Full access enables shell, network and unrestricted file access without approval."
+                               if level == 3 else "C4D tools including Python and rendering can run without approval. Python runs inside Cinema 4D with its file access.")
+                    if not gui.QuestionDialog(warning + "\nApplies to new chats until changed, including their replies and retries. Continue?"):
+                        self.SetInt32(255, 1)
+            elif uid == 259:
+                access = {2: "scene", 3: "full"}.get(self.GetInt32(255), "ask")
+                target = st.selected
+                if target and gui.QuestionDialog(f"Set {target['role']} to {st.access_levels[access]} on its next run?"):
+                    if target is st.selected:
+                        st.action("access", access)
             elif uid == 236:
+                access = {2: "scene", 3: "full"}.get(self.GetInt32(255), "ask")
                 st.submit(
                     text,
                     ("Auto", *roles)[self.GetInt32(232) - 1],
                     self.chain,
                     self.reserve,
+                    access=access,
                 )
                 self.SetString(231, "")
             elif uid == 237:
